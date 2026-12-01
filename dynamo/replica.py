@@ -32,7 +32,7 @@ class NodeServiceServicer(dynamo_pb2_grpc.NodeServiceServicer):
     async def ReplicaPut(self, request, context):
         """Store one version. A dominated version is acknowledged but not stored.
         With ``hint_for`` set (and not this node) the version is kept as a hint for that node,
-        to be handed back when it is ALIVE again (D6b)."""
+        to be handed back when it is ALIVE again."""
         version = version_from_proto(request.version)
         if request.hint_for and request.hint_for != self._node.node_id:
             await self._node.storage.put_hint(request.hint_for, request.key, version)

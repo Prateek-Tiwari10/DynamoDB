@@ -1,7 +1,7 @@
-"""Sloppy quorum on a real 5-node in-process cluster (SPEC cluster tests 3 and 4).
+"""Sloppy quorum on a real 5-node in-process cluster (cluster tests 3 and 4).
 
 Two of the three owners of a key are killed. With sloppy quorum off the write fails; with it on,
-stand-ins take the write as hints and hand it to the owners when they come back (D6b).
+stand-ins take the write as hints and hand it to the owners when they come back.
 """
 
 from dynamo import dynamo_pb2

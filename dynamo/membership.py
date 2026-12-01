@@ -75,7 +75,7 @@ class Membership:
                 await self._task
             self._task = None
 
-    # ----- reading the table (frozen in D0)
+    # ----- reading the table
 
     def state(self, node_id: str) -> MemberState:
         """This node's opinion of ``node_id``. Itself is always ALIVE. Unknown id -> KeyError."""
@@ -114,7 +114,7 @@ class Membership:
         """
         self._callbacks.append(callback)
 
-    # ----- gossip (D6a)
+    # ----- gossip
 
     def tick(self) -> None:
         """Raise this node's own heartbeat by one (once per gossip tick)."""

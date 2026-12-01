@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The only gRPC codes that mean "the target never answered" (D0-M 3.1).
+# The only gRPC codes that mean "the target never answered".
 RETRY_CODES = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
 # Route order: ALIVE first, then SUSPECT, then DEAD.
 STATE_RANK = {ALIVE: 0, SUSPECT: 1, DEAD: 2}
@@ -200,7 +200,7 @@ class Coordinator:
         context = context_of(versions)       # b"" for an unknown key
         if not live:  # unknown key, or only tombstones: still return the context
             return GetResponse(status=NOT_FOUND, context=context, read_from=read_from)
-        values = list(dict.fromkeys(v.value for v in live))   # equal values once (DEC-11)
+        values = list(dict.fromkeys(v.value for v in live))   # equal values once
         return GetResponse(status=OK, values=values, context=context, read_from=read_from)
 
     async def _write_local(self, key: str, context: VectorClock, value: bytes,
@@ -214,7 +214,7 @@ class Coordinator:
 
     def _new_clock(self, context: VectorClock, stored: list[Version]) -> VectorClock:
         """The context clock with this node's counter set to
-        max(context[self], highest own counter among the stored versions) + 1  (DEC-02),
+        max(context[self], highest own counter among the stored versions) + 1,
         then pruned to ``vclock_max_entries``. Stored clocks are not merged in: that would
         drop siblings the client never saw."""
         own_stored = max((v.clock.counters.get(self.node_id, 0) for v in stored), default=0)
@@ -227,7 +227,7 @@ class Coordinator:
     def _targets(self, key: str, replicas: list[str]) -> list[tuple[str, str]]:
         """Where a write's other copies go, as (node, hint_for); hint_for "" = a real owner.
 
-        Sloppy quorum off: every other owner not seen as DEAD (D7). On: the ALIVE other owners,
+        Sloppy quorum off: every other owner not seen as DEAD. On: the ALIVE other owners,
         plus one stand-in for each other owner that is not ALIVE (SUSPECT or DEAD), paired in
         preference order; fewer stand-ins if not enough nodes are ALIVE."""
         others = [node_id for node_id in replicas if node_id != self.node_id]
@@ -252,7 +252,7 @@ class Coordinator:
                  node_id for node_id, hint_for in targets}
         acks, late = await self._wait_for(tasks, have=1, needed=w, deadline=deadline)
         for task in late:
-            self._track(task)                            # not cancelled (D5 Q4)
+            self._track(task)                            # not cancelled: finishes in the background
         return [self.node_id] + [node_id for node_id, _ in acks]
 
     async def _collect(self, key: str, others: list[str], r: int, deadline: float
@@ -316,7 +316,7 @@ class Coordinator:
             return None
         return [version_from_proto(v) for v in reply.versions]
 
-    # ----- read repair (D7) -----
+    # ----- read repair -----
 
     async def _repair(self, key: str, local: list[Version],
                       answers: list[tuple[str, list[Version]]],

@@ -11,7 +11,7 @@ skipping any that is not ALIVE) and compares the keys both of them own:
    ``MAX_BUCKETS_PER_ROUND``) are swapped with ``ExchangeBuckets``: each side sends its keys and
    versions in those buckets, and each side merges what it gets with ``storage.apply``.
 
-``apply`` is idempotent and order-free (DEC-11), so a round that runs twice, or two rounds of the
+``apply`` is idempotent and order-free, so a round that runs twice, or two rounds of the
 same pair at the same time, are harmless. Hints are never part of a tree: they live apart from
 this node's own data.
 """

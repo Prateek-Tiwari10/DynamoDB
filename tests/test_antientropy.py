@@ -1,4 +1,4 @@
-"""Tests for dynamo/antientropy.py (D6c).
+"""Tests for dynamo/antientropy.py.
 
 Unit part: two AntiEntropy objects with real storage and a real ring, connected by a fake stub
 that calls the other side's handlers directly (no network). Cluster part: a real 5-node cluster

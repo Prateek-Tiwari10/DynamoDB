@@ -261,7 +261,7 @@ async def final_values(cluster: RealCluster, keys: list[str]) -> tuple[dict[str,
 
 
 def check_no_loss(writes: list[Write], final: dict[str, set[str]]) -> dict:
-    """The no-loss proof (D10 §6, chain rule). Returns the counts and the lost writes."""
+    """The no-loss proof (chain rule). Returns the counts and the lost writes."""
     by_key: dict[str, list[Write]] = defaultdict(list)
     for write in writes:
         by_key[write.key].append(write)

@@ -69,7 +69,7 @@ def advance(clock: VectorClock, node_id: str, counter: int,
             now_ms: int | None = None) -> VectorClock:
     """A copy with ``node_id``'s entry set to ``counter``, stamped with ``now_ms``.
 
-    The coordinator computes ``counter`` (DEC-02); this function only stores it.
+    The coordinator computes ``counter``; this function only stores it.
     ``now_ms`` defaults to the current wall-clock time; tests pass a fixed value.
     """
     if now_ms is None:

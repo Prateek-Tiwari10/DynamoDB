@@ -98,7 +98,7 @@ def test_delete_unknown_key(tmp_path):
 
 
 def test_keys_lists_own_data_only(tmp_path):
-    """keys() (for anti-entropy, D6c): own keys, tombstoned ones too, never hints."""
+    """keys() (for anti-entropy): own keys, tombstoned ones too, never hints."""
     storage = open_storage(tmp_path)
 
     async def run() -> None:

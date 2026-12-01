@@ -18,7 +18,7 @@ from dynamo.wire import version_from_proto, version_to_proto
 
 ONE_NODE = ClusterConfig(nodes={"node1": "localhost:50051"}, n=1, r=1, w=1)
 FIVE_NODES = ClusterConfig(nodes={f"node{i}": f"localhost:5005{i}" for i in range(1, 6)})
-FIVE_STRICT = ClusterConfig(nodes=FIVE_NODES.nodes, sloppy_quorum=False)   # D5 / D7 routing
+FIVE_STRICT = ClusterConfig(nodes=FIVE_NODES.nodes, sloppy_quorum=False)   # routing without stand-ins
 WITH_NODE7 = ClusterConfig(nodes={"node1": "localhost:50051", "node7": "localhost:50057"},
                            n=1, r=1, w=1)
 KNOWN = {"node1", "node2", "node3", "node7"}
@@ -325,7 +325,7 @@ def test_key_lock_is_one_lock_per_key():
     assert coordinator._key_lock("a") is not coordinator._key_lock("b")
 
 
-# ---------- read repair (D7) ----------
+# ---------- read repair ----------
 
 class FakePeers:
     """Records every ReplicaPut and ReplicaGet and keeps what was put in ``stored`` (which also
@@ -465,7 +465,7 @@ async def test_get_and_put_skip_a_dead_replica():
 
 
 async def test_fast_fail_counts_only_alive():
-    # Meet's D7 Q5 decision: a SUSPECT replica does not count towards W / R.
+    # Design rule: a SUSPECT replica does not count towards W / R.
     coordinator = make_coordinator(FIVE_STRICT)
     key = next(k for k in (f"k{i}" for i in range(1000))
                if coordinator._replicas(k)[0] == "node1")
@@ -477,7 +477,7 @@ async def test_fast_fail_counts_only_alive():
     assert coordinator.peers.puts == []
 
 
-# ---------- sloppy quorum (D8) ----------
+# ---------- sloppy quorum ----------
 
 def owners_and_outsiders(coordinator: Coordinator) -> tuple[str, list[str], list[str]]:
     """A key whose first owner is node1, its owners, and the other nodes in ring order."""
@@ -564,7 +564,7 @@ async def test_fast_fail_counts_stand_ins():
 
 
 async def test_all_owners_dead_fails():
-    # node1 is not an owner here; all 3 owners are down. Q6: no stand-in coordinates, so the
+    # node1 is not an owner here; all 3 owners are down. No stand-in coordinates, so the
     # forward attempts fail and the client gets QUORUM_FAILED, even with sloppy quorum on.
     coordinator = make_coordinator(FIVE_NODES)
     key = next(k for k in (f"k{i}" for i in range(1000)) if "node1" not in coordinator._replicas(k))

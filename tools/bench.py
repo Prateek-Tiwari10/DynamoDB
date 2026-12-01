@@ -9,7 +9,7 @@ on 50051-50055 is not touched. Node data goes to a temp folder under ~/.cache/dy
 real disk, so the log's fsync costs what it really costs (/tmp is often tmpfs). ``--existing`` measures a running cluster instead
 (for example the Docker one); it never starts or kills nodes there.
 
-Workload (SPEC): 50/50 get/put, 1 KB values, 10,000 keys, 16 clients, closed loop: each client
+Workload: 50/50 get/put, 1 KB values, 10,000 keys, 16 clients, closed loop: each client
 sends one request, waits for the reply, then sends the next. Closed loop hides queueing delay
 ("coordinated omission"): a client stuck on a slow reply sends nothing meanwhile.
 """

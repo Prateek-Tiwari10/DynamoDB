@@ -127,7 +127,7 @@ message ReplicaGetResponse {
   repeated Version versions = 2;   // empty = not found
 }
 
-// ---------- Data and membership (D0-P) ----------
+// ---------- Data and membership ----------
 
 message VectorClock {
   map<string, uint64> counters = 1;    // node_id -> counter
@@ -161,7 +161,7 @@ message GossipMessage {
   repeated Member members = 2;
 }
 
-// ---------- Merkle anti-entropy (D6c) ----------
+// ---------- Merkle anti-entropy ----------
 
 message TreeRoot {
   string sender = 1;

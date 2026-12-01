@@ -1,4 +1,4 @@
-"""Real-cluster tests 1, 2, 5, 6, 7 (D10 §5): routing, one node down, siblings, read repair,
+"""Real-cluster tests 1, 2, 5, 6, 7: routing, one node down, siblings, read repair,
 failure detector. Real timers: SUSPECT after 5 s, DEAD after 10 s."""
 
 import asyncio
@@ -48,7 +48,7 @@ async def test_5_same_old_context_gives_siblings(cluster, fresh):
     old_context = (await get(cluster, a, key)).context
     assert (await put(cluster, a, key, b"x", old_context)).status == dynamo_pb2.OK
     # The next write must be coordinated by another node: through the same coordinator the second
-    # write would get a higher counter and look newer than x (DEC-02).
+    # write would get a higher counter and look newer than x.
     await cluster.kill(a)
     assert (await put(cluster, b, key, b"y", old_context)).status == dynamo_pb2.OK
 

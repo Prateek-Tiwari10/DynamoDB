@@ -5,7 +5,7 @@ acknowledged write survives a crash. After ``snapshot_every`` log lines the whol
 copied to ``snapshot.json`` and the log is cleared. On startup the dict is rebuilt from the
 snapshot plus the log.
 
-Hints (writes held for another node that was down, D6b) live in a separate table: they share the
+Hints (writes held for another node that was down) live in a separate table: they share the
 log, but they are never part of this node's own data, so ``get`` and ``counts`` do not see them.
 The snapshot step also copies them to ``hints.json``.
 """
@@ -63,7 +63,7 @@ def encode_line(key: str, version: Version, hint_for: str = "") -> bytes:
 
 
 def encode_drop_line(owner: str, key: str, version: Version) -> bytes:
-    """Build the log line that deletes a delivered hint (D6b)."""
+    """Build the log line that deletes a delivered hint."""
     record = {"op": "drop_hint", "owner": owner, "key": key, "clock": vclock.to_json(version.clock)}
     return json.dumps(record).encode("utf-8") + b"\n"
 
@@ -162,7 +162,7 @@ class Storage:
             await self._count_line()
         return True
 
-    # ----------------------------------------------------------------- hints (D6b)
+    # ----------------------------------------------------------------- hints
 
     async def put_hint(self, owner: str, key: str, version: Version) -> None:
         """Keep ``version`` of ``key`` for ``owner``, a node that was down when it was written.
@@ -280,7 +280,7 @@ class Storage:
     # ----------------------------------------------------------------- write
 
     async def _write_line(self, line: bytes, fsync: bool) -> None:
-        """Append one line to the log (lock held). A failure exits the node (DEC-06)."""
+        """Append one line to the log (lock held). A failure exits the node."""
         try:
             await asyncio.to_thread(self._append_to_log, line, fsync)
         except OSError:

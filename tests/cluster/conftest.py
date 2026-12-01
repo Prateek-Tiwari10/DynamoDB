@@ -1,4 +1,4 @@
-"""Fixtures for the tests against the real 5-node cluster (D10).
+"""Fixtures for the tests against the real 5-node cluster.
 
 Skipped unless ``RUN_CLUSTER=1`` (``make cluster-test``). ``CLUSTER_TARGET=local`` (default:
 5 local processes) or ``docker``. All tests share one cluster and one event loop for the whole

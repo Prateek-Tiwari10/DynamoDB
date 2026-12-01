@@ -1,7 +1,7 @@
 """Hinted handoff on a real 5-node in-process cluster (handoff_retry_ms 300 in test timers).
 
-Until D8 (sloppy quorum) sends hinted writes itself, the tests send the hinted ReplicaPut
-straight to a stand-in, as D8's coordinator will.
+The tests send the hinted ReplicaPut straight to a stand-in, as the coordinator does when
+sloppy quorum is on.
 """
 
 from dynamo import dynamo_pb2

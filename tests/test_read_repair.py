@@ -19,7 +19,7 @@ KEY = "cart:42"
 
 @pytest.fixture
 async def cluster(make_cluster):
-    """Sloppy quorum off: these tests are about read repair and D7 routing; with it on, a
+    """Sloppy quorum off: these tests are about read repair and routing; with it on, a
     stand-in's hint could reach the stale replica first and hide what is being tested."""
     return await make_cluster(5, sloppy_quorum=False)
 

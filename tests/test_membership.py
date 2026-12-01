@@ -53,7 +53,7 @@ def pair(m: Membership, node_id: str) -> tuple[int, int]:
     return member.incarnation, member.heartbeat
 
 
-# ----------------------------------------------------------- static table (D0)
+# ----------------------------------------------------------- static table
 
 def test_static_table(membership):
     assert [m.node_id for m in membership.members()] == [f"node{i}" for i in range(1, 6)]

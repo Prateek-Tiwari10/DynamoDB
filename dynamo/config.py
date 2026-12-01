@@ -84,7 +84,7 @@ def _validate(config: ClusterConfig, path: str) -> None:
 class _LogDefaults(logging.Filter):
     """Gives ``node_id`` and ``request_id`` a "-" value when nothing else set them.
 
-    Meet's ``RequestIdFilter`` sets the real values; this only keeps LOG_FORMAT from failing
+    ``RequestIdFilter`` (dynamo/reqid.py) sets the real values; this only keeps LOG_FORMAT from failing
     on a record that did not pass through it.
     """
 

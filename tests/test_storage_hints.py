@@ -1,4 +1,4 @@
-"""Hint parts of dynamo/storage.py (D6b): put_hint, hints, drop_hint, replay and snapshot."""
+"""Hint parts of dynamo/storage.py: put_hint, hints, drop_hint, replay and snapshot."""
 
 import json
 
@@ -104,7 +104,7 @@ async def test_old_data_folder_without_hints_file_loads(tmp_path):
     storage = open_storage(tmp_path, snapshot_every=1)
     await storage.apply("own", A1)                                # snapshot written
     await storage.close()
-    (tmp_path / "hints.json").unlink()                            # as before D6b
+    (tmp_path / "hints.json").unlink()                            # a data folder from before hints existed
     again = open_storage(tmp_path)
     assert again.get("own") == [A1] and again.hints() == {}
 

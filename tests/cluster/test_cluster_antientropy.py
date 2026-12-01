@@ -1,4 +1,4 @@
-"""Real-cluster test 9 (D10 §5): Merkle anti-entropy copies a key that only one replica has to
+"""Real-cluster test 9: Merkle anti-entropy copies a key that only one replica has to
 the other two, with no client read at all (anti-entropy every 10 s, round-robin partners)."""
 
 from dynamo import dynamo_pb2

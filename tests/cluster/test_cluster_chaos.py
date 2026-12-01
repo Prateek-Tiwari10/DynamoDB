@@ -1,4 +1,4 @@
-"""Real-cluster test 8 (D10 §5–§8): the chaos run. CHAOS_SECONDS (default 300) of faults under
+"""Real-cluster test 8: the chaos run. CHAOS_SECONDS (default 300) of faults under
 load, then the no-loss proof and the convergence check. The report goes to results/."""
 
 import os
