@@ -11,31 +11,39 @@
     @top-right { content: none; border: none; }
     @bottom-center { content: none; } }
   body { text-align: center; }
-  .sheet { height: 297mm; box-sizing: border-box; padding: 58mm 26mm 22mm; display: flex; flex-direction: column; align-items: center; }
-  .inst { font-size: 11pt; letter-spacing: 0.04em; font-variant: small-caps; }
-  .course { font-size: 12pt; margin-top: 4pt; }
-  .title { font-family: "LM Roman 17", var(--serif); font-weight: normal; font-size: 25pt; line-height: 1.22; margin: 34pt 0 0; }
-  .title b { font-family: "LM Roman 12", var(--serif); font-weight: bold; }
+  .sheet { height: 297mm; box-sizing: border-box; padding: 20mm 24mm 18mm;
+           display: flex; flex-direction: column; align-items: center; }
+  .inst { font-family: "LM Roman 12", var(--serif); font-weight: bold; font-size: 13pt;
+          letter-spacing: 0.02em; line-height: 1.4; white-space: nowrap; }
+  .course { font-size: 11.5pt; margin-top: 7pt; }
+  .rule { width: 100%; border-top: 1.4pt solid #000; margin-top: 9pt; }
+  .rule.thin { border-top: 0.5pt solid #000; margin-top: 1.6pt; }
+  .kind { margin-top: 46mm; font-size: 11pt; letter-spacing: 0.16em; }
+  .title { font-family: "LM Roman 12", var(--serif); font-weight: bold; font-size: 25pt;
+           line-height: 1.22; margin-top: 12pt; }
   .subtitle { font-style: italic; font-size: 12pt; margin-top: 10pt; }
-  .kind { font-size: 11.5pt; margin-top: 12pt; }
-  .team { margin-top: 64pt; }
-  .team table { font-size: 11pt; margin: 0 auto; }
-  .team th, .team td { padding: 3pt 12pt; text-align: left; }
-  .date { margin-top: auto; font-size: 11.5pt; }
-  .links { margin-top: 26pt; font-size: 10pt; line-height: 1.5; }
-  .links .lbl { font-size: 9.6pt; }
-  .links .url { font-size: 9.6pt; }
+  .by { margin-top: 30mm; font-size: 11pt; font-style: italic; }
+  .team table { font-size: 11pt; margin: 8pt auto 0; }
+  .team th, .team td { padding: 3pt 14pt; text-align: left; }
+  .foot { margin-top: auto; width: 100%; }
+  .date { font-size: 11.5pt; margin-bottom: 9pt; }
+  .links { margin: 7pt auto 0; font-size: 9.8pt; }
+  .links td { padding: 1.5pt 6pt; text-align: left; border: none !important; }
+  .links td:first-child { text-align: right; font-weight: bold; }
+  .links .url { font-size: 9.4pt; }
 </style>
 </head>
 <body>
 <div class="sheet">
-  <div class="inst">International Institute of Information Technology, Hyderabad</div>
-  <div class="course">Distributed Systems · Monsoon 2026</div>
+  <div class="inst">INTERNATIONAL INSTITUTE OF INFORMATION TECHNOLOGY<br>HYDERABAD</div>
+  <div class="rule"></div><div class="rule thin"></div>
+  <div class="course">Course Project · Distributed Systems · Monsoon 2026</div>
 
-  <div class="title"><b>Dynamo-Style Distributed<br>Key-Value Store</b></div>
+  <div class="kind">FINAL PROJECT REPORT</div>
+  <div class="title">Dynamo-Style Distributed<br>Key-Value Store</div>
   <div class="subtitle">A leaderless, fault-tolerant, eventually consistent storage system</div>
-  <div class="kind">Final Report</div>
 
+  <div class="by">Submitted by</div>
   <div class="team">
     <table>
       <thead><tr><th>Name</th><th>Roll number</th></tr></thead>
@@ -46,12 +54,13 @@
     </table>
   </div>
 
-  <div class="date">December 2026</div>
-  <div class="links">
-    <div class="lbl">Code, tests and raw results:</div>
-    <div class="url"><a href="https://github.com/Prateek-Tiwari10/DynamoDB">https://github.com/Prateek-Tiwari10/DynamoDB</a></div>
-    <div class="lbl" style="margin-top:6pt">Live demo (5-node cluster with dashboard, open in a browser):</div>
-    <div class="url"><a href="https://dynamo-kv-demo.indiasouthcentral.cloudapp.azure.com">https://dynamo-kv-demo.indiasouthcentral.cloudapp.azure.com</a></div>
+  <div class="foot">
+    <div class="date">December 2026</div>
+    <div class="rule thin" style="margin-top:0"></div>
+    <table class="links">
+      <tr><td>Source code</td><td class="url"><a href="https://github.com/Prateek-Tiwari10/DynamoDB">https://github.com/Prateek-Tiwari10/DynamoDB</a></td></tr>
+      <tr><td>Live demonstration</td><td class="url"><a href="https://dynamo-kv-demo.indiasouthcentral.cloudapp.azure.com">https://dynamo-kv-demo.indiasouthcentral.cloudapp.azure.com</a></td></tr>
+    </table>
   </div>
 </div>
 </body>

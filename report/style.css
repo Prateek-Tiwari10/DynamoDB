@@ -141,10 +141,11 @@ figure .caption { text-align: justify; }
 .muted { color: #333; }
 
 /* table of contents */
-.toc { margin-top: 6pt; }
+.toc { margin-top: 2pt; font-size: 9.6pt; line-height: 1.3; }
 .toc .row { display: flex; align-items: baseline; margin: 0; }
-.toc .row.sec { font-weight: bold; margin-top: 11pt; }
-.toc .row.sub { padding-left: 1.6em; margin-top: 2.5pt; }
+.toc .row.sec { font-weight: bold; margin-top: 5.5pt; }
+.toc .row.sub { padding-left: 1.6em; margin-top: 0.5pt; }
+ul.limits li { margin-bottom: 6pt; }
 .toc .n { display: inline-block; min-width: 1.6em; }
 .toc .row.sub .n { min-width: 2.3em; }
 .toc .dots { flex: 1; border-bottom: 1pt dotted #555; margin: 0 6pt; transform: translateY(-3pt); }

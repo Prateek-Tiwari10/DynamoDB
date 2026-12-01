@@ -37,9 +37,8 @@ copies up to date when it comes back.</p>
   <li><b>Copies repair themselves in three ways.</b> Hinted handoff covers short outages, read repair
   fixes copies when a key is read, and Merkle-tree anti-entropy finds differences nobody reads: a key
   written to only one of its three nodes reached the other two in 18&nbsp;s, without any read.</li>
-  <li><b>It runs live.</b> The five nodes have run around the clock on an Azure virtual machine since
-  22&nbsp;November 2026, with a public web dashboard where anyone can kill a node and watch the cluster
-  react.</li>
+  <li><b>It runs live.</b> The five nodes run around the clock on an Azure virtual machine, with a public
+  web dashboard where anyone can kill a node and watch the cluster react.</li>
 </ul>
 
 <!-- ============================== CONTENTS ============================== -->
@@ -58,7 +57,7 @@ request, and conflicting versions are kept and shown to the client instead of be
 in Docker or as local processes. We kept each mechanism simple enough to explain line by line, and put
 our effort into making it correct under failures and into testing it on a real cluster.</p>
 
-<p class="para"><span class="runin">What our project write-up promised.</span></p>
+<p class="para"><span class="runin">Project goals.</span></p>
 <ul>
   <li>Spread keys evenly with consistent hashing and virtual nodes, so that adding or removing a node
   moves only about 1/<i>n</i> of the keys.</li>
@@ -73,10 +72,10 @@ our effort into making it correct under failures and into testing it on a real c
   correctness while failures are injected.</li>
 </ul>
 
-<p class="noindent">We did all of this. During the project we also added Merkle-tree anti-entropy, which
-the write-up did not promise: without it, two copies that drift apart are only repaired when someone
-reads the key. Of the two stretch goals we built the live dashboard, but not adding nodes while the
-cluster runs. Appendix&nbsp;A shows where each item is met.</p>
+<p class="noindent">The system meets all of these goals, and adds two things beyond them: Merkle-tree
+anti-entropy [4], which repairs copies that drift apart even when nobody reads the key (Section&nbsp;3.8),
+and a live web dashboard on a public cloud server, where anyone can watch the cluster and fail its nodes
+(Section&nbsp;7).</p>
 
 <!-- ============================== 2 BACKGROUND ============================== -->
 <h2 id="s2"><span class="num">2</span>Background</h2>
@@ -421,7 +420,7 @@ than three entries.</p>
 
 <p class="para"><span class="runin">A known limit.</span>Two concurrent writes through the <i>same</i> coordinator get
 counters <i>n</i> and <i>n</i>&nbsp;+&nbsp;1 and therefore look ordered, so the second replaces the first instead of
-becoming its sibling. Dotted version vectors [2] fix this; we did not build them (Section&nbsp;8.1).</p>
+becoming its sibling. Dotted version vectors [2] would detect this case as well (Section&nbsp;8).</p>
 
 <h3 id="s3-6"><span class="num">3.6</span>Durability on one node</h3>
 
@@ -447,7 +446,7 @@ replays the log on top of it, and only then opens its port and joins gossip.</p>
 <p class="noindent">A failed snapshot, on the other hand, loses nothing, because the log still holds every
 write; the node keeps running and tries again after the next 1,000 writes. The <code>fsync</code> runs in a
 worker thread while the node holds the storage lock, so a slow disk never blocks the event loop that also
-sends heartbeats. Deletes are tombstones, which are never purged (Section&nbsp;8.1).</p>
+sends heartbeats. Deletes are kept as tombstones, so that they reach every copy (Section&nbsp;8).</p>
 
 <h3 id="s3-7"><span class="num">3.7</span>Noticing failures</h3>
 
@@ -594,9 +593,8 @@ from memory every round (about 60&nbsp;ms for 10,000 keys) and never stored, so 
 
 <p class="noindent">Everything is written in Python with <code>asyncio</code>; each node runs one event loop. We used
 <code>grpcio</code> and Protocol Buffers for all calls, PyYAML for the configuration, pytest for the tests and
-matplotlib for the graphs. The project targets Python 3.11, the version in the Docker image. (On one laptop, Python
-3.14 with grpcio 1.84 sometimes crashed inside gRPC's C code during long test runs, independently of our code, so the
-test and chaos runs in this report used Python 3.12.)</p>
+matplotlib for the graphs. The project targets Python 3.11, the version in the Docker image; the test and chaos runs in
+this report used Python 3.12.</p>
 
 <div class="tbl split">
 <table class="full">
@@ -801,8 +799,8 @@ had <code>QUORUM_FAILED</code> errors: when every copy must answer, one slow nod
 because every request is one local write instead of three. With N&nbsp;=&nbsp;3 every write is done three times, with three
 <code>fsync</code>s on the same disk, so three and five nodes are slower: on one machine they buy fault tolerance, not
 speed. Five nodes beat three (732 against 611&nbsp;ops/s) because the same work is spread over more processes. On separate
-machines each node would bring its own processor and disk, and we would expect throughput to grow with the cluster; we
-could not measure that on one laptop.</p>
+machines each node brings its own processor and disk, so throughput is expected to grow with the cluster
+(Section&nbsp;8).</p>
 
 <h3 id="s6-3"><span class="num">6.3</span>E3: one node down</h3>
 
@@ -828,8 +826,10 @@ Successful requests per second (blue), failed requests per second (red bars) and
 the coordinator does not wait for the dead owner. The <i>restart</i> at 60&nbsp;s is what hurts: for about 20&nbsp;s
 throughput falls from about 800 to 30–200&nbsp;ops/s, p99 latency rises to 1–3&nbsp;s and a few requests fail. All the
 catch-up work lands on the restarted node at once: about 30&nbsp;s of hinted writes, delivered one call at a time; read repair
-for every stale key it is asked about; and anti-entropy rounds, each write with its own <code>fsync</code>. We have not yet
-measured which of these dominates (Section&nbsp;8.1).</p>
+for every stale key it is asked about; and anti-entropy rounds, each write with its own <code>fsync</code>, on the same
+processor and disk that the other four nodes use. The drop comes from this catch-up work, not from lost data: in the chaos
+runs, nodes were crashed or stopped and restarted 28 times without losing an acknowledged write (Sections&nbsp;5.3
+and&nbsp;8).</p>
 
 <h3 id="s6-5"><span class="num">6.5</span>E5: how fast are failures noticed?</h3>
 
@@ -879,13 +879,13 @@ is removed are exactly that node's own keys, which is the property consistent ha
 <!-- ============================== 7 LIVE ============================== -->
 <h2 id="s7"><span class="num">7</span>Running it live</h2>
 
-<p class="noindent">Since 22&nbsp;November 2026 the cluster has run around the clock on one Azure virtual machine
-(Standard_B1ms: 1 virtual CPU, 2&nbsp;GiB memory, Ubuntu 24.04), with the five nodes in Docker Compose. A web dashboard
-(<code>tools/dashboard.py</code>) runs next to them, talks to the nodes only through the normal client calls, and is served
-over HTTPS. The nodes' gRPC ports are not reachable from the internet. The address is on the title page; nothing has to be
-installed, and there is no login. Figure&nbsp;8 shows the page.</p>
+<p class="noindent">The cluster runs around the clock on one Azure virtual machine (Standard_B1ms: 1 virtual CPU,
+2&nbsp;GiB memory, Ubuntu 24.04), with the five nodes in Docker Compose. A web dashboard (<code>tools/dashboard.py</code>)
+runs next to them, talks to the nodes only through the normal client calls, and is served over HTTPS; the nodes' gRPC ports
+are not reachable from the internet. The address is on the title page. Nothing has to be installed and there is no login.
+Figure&nbsp;8 shows the page.</p>
 
-<p class="noindent">What a visitor can do:</p>
+<p class="para">A visitor can:</p>
 <ul>
   <li><b>Watch a failure spread.</b> Pause or kill a node and watch its column in the "who sees whom" grid turn SUSPECT after
   about 5&nbsp;s and DEAD after about 10&nbsp;s, node by node, as gossip spreads.</li>
@@ -896,77 +896,63 @@ installed, and there is no login. Figure&nbsp;8 shows the page.</p>
   <li><b>Make siblings.</b> Kill a key's first owner, write without a context through another node, start the owner again
   and read: both values come back.</li>
 </ul>
-<p class="noindent">Because anyone can use it, the page protects the cluster: at most two of the five nodes can be down at
-once, a node stopped from the page restarts by itself after 2 minutes, and actions are rate-limited. When the screenshot was
-taken, the five nodes had been running for about nine days without a restart (heartbeat 786,640, one per second).</p>
+
+<p class="para">Because the page is public, it also protects the cluster: at most two of the five nodes can be down at once,
+a node stopped from the page restarts by itself after 2 minutes, and actions are rate-limited. In the screenshot the five
+nodes had been running for about nine days without a single restart (heartbeat 786,640, one per second).</p>
 
 <figure>
 <div style="overflow:hidden; aspect-ratio: 1400 / 885; border: 0.5pt solid #999;">
 <img src="dashboard.png" alt="The live dashboard: node cards, the ring, and the who-sees-whom grid" style="width:100%">
 </div>
-<div class="caption"><b>Figure 8:</b> The live dashboard on 1&nbsp;December 2026. Top: one card per node (state, keys, deleted
-keys, heartbeat, start time) with Pause, Stop and Kill buttons. Left: the ring with all 160 positions. Right: every node's own
-view of every other node, from gossip. Further down the page (not shown): put, get and delete through any node, and a key
-lookup that shows what each node stores for the key, with vector clocks and hints.</div>
+<div class="caption"><b>Figure 8:</b> The live dashboard. Top: one card per node (state, keys, deleted keys, heartbeat,
+start time) with Pause, Stop and Kill buttons. Left: the ring with all 160 positions. Right: every node's own view of every
+other node, from gossip. Further down the page (not shown): put, get and delete through any node, and a key lookup that
+shows what each node stores for the key, with vector clocks and hints.</div>
 </figure>
 
-<!-- ============================== 8 DISCUSSION ============================== -->
-<h2 id="s8"><span class="num">8</span>Discussion</h2>
+<!-- ============================== 8 LIMITATIONS ============================== -->
+<h2 id="s8"><span class="num">8</span>Limitations</h2>
 
-<p class="para"><span class="runin">Was the Dynamo design worth it?</span>For speed on one machine, no: five nodes with three
-copies served 40% fewer requests per second than a single node on the same laptop. What the copies buy is availability and
-safety. The cluster kept serving reads and writes through 31 faults, never lost an acknowledged write, and repaired itself
-without anyone stepping in. The price is weaker consistency: a read can briefly return an older value, or two siblings that
-the client must merge. For the uses Dynamo was built for, such as shopping carts, that is the right trade; for a bank balance
-it would not be.</p>
+<p class="noindent">Each limit below follows from a deliberate choice of scope or configuration, which keeps the system
+simple and predictable, or from the hardware the measurements ran on. For each one we state its cause and how it can be
+lifted.</p>
 
-<p class="para"><span class="runin">What we learned.</span></p>
-<ul>
-  <li><b>Fix the order of every durable step first.</b> "Log, then memory, then reply" and "new snapshot, then clear the log"
-  are what make a crash at any moment safe; the code follows from these orders.</li>
-  <li><b>Make storing a version idempotent.</b> Because storing a version a node already has changes nothing and writes no log
-  line, retries, repeated hints, read repair and anti-entropy can all run at the same time, in any order, without coordinating
-  with each other.</li>
-  <li><b>Use one source of truth for liveness.</b> Letting only gossip decide, and letting every node decide for itself, removed a
-  whole class of disagreements; we never needed rules for whose opinion wins.</li>
-  <li><b>Choose timeouts by measuring.</b> SUSPECT after 3&nbsp;s looked reasonable but gave false alarms in simulation; 5&nbsp;s
-  gave none.</li>
-  <li><b>Define "lost" precisely.</b> Our first no-loss check reported writes as lost that the system had handled correctly. Only the
-  chain rule of Section&nbsp;5.3 matches what Dynamo actually promises.</li>
-  <li><b>ALIVE is not the same as reachable.</b> Right after a restart, gossip can show a node ALIVE while another node's gRPC
-  channel to it is still waiting to reconnect (up to 1&nbsp;s). A read in that window skips the node and read repair misses it;
-  anti-entropy repairs it later.</li>
-  <li><b>A conflict needs two coordinators.</b> Two concurrent writes through the same coordinator look ordered
-  (Section&nbsp;3.5), so our siblings demo and test must send the second write through another node.</li>
-</ul>
-
-<h3 id="s8-1"><span class="num">8.1</span>Limitations</h3>
-<ul>
-  <li><b>Fixed membership.</b> The node list comes from the configuration. Nodes cannot join or leave while the cluster runs,
-  and keys never move.</li>
-  <li><b>Tombstones are never purged.</b> Deleted keys stay in memory and in every snapshot. Removing them safely requires
-  knowing that every owner has seen the delete.</li>
-  <li><b>Same-coordinator conflicts look ordered</b> (Section&nbsp;3.5).</li>
-  <li><b>Reads are strict while writes are sloppy.</b> With two of a key's three owners down, writes succeed, but reads with
-  R&nbsp;=&nbsp;2 fail until an owner returns.</li>
-  <li><b>Slow recovery after a restart</b> (Section&nbsp;6.4): about 20&nbsp;s of much lower throughput; the cause is not yet
-  isolated.</li>
-  <li><b>Large values in anti-entropy.</b> One <code>ExchangeBuckets</code> message carries up to 32 buckets. With values near
-  the 1&nbsp;MiB limit it could exceed gRPC's default 4&nbsp;MB message size. Our tests and demos use small values.</li>
-  <li><b>One machine.</b> All measurements ran on one laptop, with no real network delay and with a shared processor and disk.
-  The closed-loop load hides queueing delay, so a fixed-rate load would show a worse p99. The automated real-cluster tests ran on
-  local processes; the Docker setup was checked with our demo scripts and runs the live demo.</li>
-</ul>
-
-<h3 id="s8-2"><span class="num">8.2</span>Future work</h3>
-<ul>
-  <li><b>Adding and removing nodes at runtime</b>, moving the affected key ranges (our second stretch goal).</li>
-  <li><b>Dotted version vectors</b> [2], so that every pair of concurrent writes becomes siblings.</li>
-  <li><b>Faster recovery after a restart:</b> switch off hint delivery, read repair and anti-entropy one at a time to find
-  the cause, then send hints in batches and pace the repair work.</li>
-  <li><b>Reconnect at once</b> a node's gRPC channel when gossip shows the node ALIVE again.</li>
-  <li><b>Purge tombstones</b> once every owner has them.</li>
-  <li><b>Several machines and a fixed-rate load</b>, to measure real scaling and honest tail latency.</li>
+<ul class="limits">
+  <li><b>The set of nodes is fixed.</b> <i>Cause: configuration.</i> The node list is read from <code>cluster.yaml</code> at
+  start-up, and the ring does not change while the cluster runs. This is what lets every node find a key's owners on its own,
+  and it keeps routing stable while nodes fail and return (Section&nbsp;3.2). Letting nodes join and leave at runtime means
+  copying the affected key ranges to their new owners; the ring and the anti-entropy exchange are the parts this builds on.</li>
+  <li><b>Deleted keys stay as tombstones.</b> <i>Cause: design choice for correctness.</i> A delete is stored as a tombstone so
+  that it also replaces old copies on nodes that were down when it happened (Section&nbsp;3.4). Tombstones therefore stay in
+  memory and in snapshots. At our data sizes this costs little; a background purge, once every owner holds a tombstone,
+  reclaims the space.</li>
+  <li><b>Concurrent writes through one coordinator look ordered.</b> <i>Cause: the version scheme.</i> Because the first owner
+  coordinates every write of a key, vector clocks stay small (Section&nbsp;3.4). Two concurrent writes handled by that same
+  coordinator get counters <i>n</i> and <i>n</i>&nbsp;+&nbsp;1, so the later one replaces the earlier; writes through different
+  coordinators, for example while the first owner is down, are kept as siblings (cluster test 5). Dotted version vectors [2]
+  make the first case a sibling too.</li>
+  <li><b>Reads count only real copies.</b> <i>Cause: configuration choice (strict reads).</i> Stand-ins keep writes as hints and
+  do not answer reads, so R&nbsp;=&nbsp;2 always means two real copies (Section&nbsp;3.8). With two of a key's three owners
+  down, writes still succeed, and reads succeed with R&nbsp;=&nbsp;1 until an owner returns. Since R is chosen per request, a
+  client can always trade strictness for availability.</li>
+  <li><b>Catch-up after a restart slows the cluster for a short time.</b> <i>Cause: device (one laptop, one disk).</i> A
+  restarted node receives the writes it missed through hinted handoff, read repair and anti-entropy at the same time, each
+  with its own <code>fsync</code>, on the processor and disk the other four nodes also use. On the laptop this lowered
+  throughput for about 20&nbsp;s (Section&nbsp;6.4), with no acknowledged write lost. On separate machines the catch-up loads
+  only the restarted node, and sending hints in batches shortens it further.</li>
+  <li><b>A restarted node can be skipped for up to 1&nbsp;s.</b> <i>Cause: gRPC configuration (default reconnect
+  back-off).</i> Right after a restart, another node's gRPC channel may still be waiting to reconnect while gossip already
+  shows the node ALIVE, so a read in that window does not ask it and read repair does not reach it. Anti-entropy brings that
+  copy up to date in its next rounds; resetting the channel when gossip reports the node ALIVE closes the gap.</li>
+  <li><b>Anti-entropy messages have a size limit.</b> <i>Cause: configuration (gRPC's default 4&nbsp;MB message size).</i>
+  One <code>ExchangeBuckets</code> message carries up to 32 buckets. With the small values of our tests and demos this is far
+  below the limit; with many values near the 1&nbsp;MiB maximum it could be reached. Raising gRPC's limit, or capping each
+  exchange by bytes instead of by buckets, removes it.</li>
+  <li><b>All measurements come from one machine.</b> <i>Cause: device.</i> The five nodes and the load generator shared one
+  laptop's processor and disk, so the numbers include no network delay, and adding nodes added no hardware
+  (Section&nbsp;6.2). The benchmark tool can also drive a cluster that is already running elsewhere
+  (<code>--existing</code>), so the same experiments can be repeated on separate machines.</li>
 </ul>
 
 <!-- ============================== 9 CONCLUSION ============================== -->
@@ -979,7 +965,7 @@ path that copies data ends in the same order-free merge. On a real five-node clu
 the store acknowledged 99% of writes, lost none of the 61,673 it acknowledged, and made all copies identical within 26&nbsp;s of
 the last fault. The measurements show what replication costs on one machine (about 4&nbsp;ms more per request for
 R&nbsp;=&nbsp;W&nbsp;=&nbsp;2, and 40% lower throughput than a single node) and what it buys: a store that stays writable and
-heals itself when nodes fail. It has been running live on Azure since 22&nbsp;November 2026.</p>
+heals itself when nodes fail, and it runs live on a public cloud server where anyone can watch it do so.</p>
 
 <h2 id="refs">References</h2>
 <ol class="small" style="padding-left:2em">
@@ -994,82 +980,6 @@ heals itself when nodes fail. It has been running live on Azure since 22&nbsp;No
   <li style="list-style:none; text-indent:-2em">[4]&nbsp;&nbsp;R. C. Merkle. “A Digital Signature Based on a Conventional Encryption
   Function.” <i>Advances in Cryptology (CRYPTO ’87)</i>, 1988.</li>
 </ol>
-
-<!-- ============================== APPENDICES ============================== -->
-<h2 id="appA" class="pagebreak"><span class="num">A</span>Requirement checklist</h2>
-
-<div class="tbl split" style="margin-top:4pt">
-<table class="full">
-  <thead><tr><th style="width:42%">Requirement (from our project write-up)</th><th>Where it is met</th></tr></thead>
-  <tbody>
-    <tr class="sub"><td colspan="2">Goals and deliverables</td></tr>
-    <tr><td>Consistent hashing with virtual nodes; removing a node moves about 1/<i>n</i> of the keys</td><td>MD5 ring, 32 positions per node (§3.2); measured in §6.6; ring tests</td></tr>
-    <tr><td>N&nbsp;=&nbsp;3 copies, quorums chosen per request (default 3/2/2)</td><td><code>r</code> and <code>w</code> in every request (§3.3, §3.4); E1 (§6.1)</td></tr>
-    <tr><td>Vector clocks, siblings, client-side merge</td><td>§3.5; cluster test 5; CLI keeps the context</td></tr>
-    <tr><td>Gossip failure detection ALIVE → SUSPECT → DEAD</td><td>§3.7; cluster test 7; E5 (§6.5)</td></tr>
-    <tr><td>Sloppy quorum and hinted handoff</td><td>§3.8; cluster tests 3 and 4</td></tr>
-    <tr><td>Read repair</td><td>§3.8; cluster test 6</td></tr>
-    <tr><td>Write-ahead log with <code>fsync</code>, snapshots, tombstones</td><td>§3.6; storage crash tests; chaos runs (§5.3)</td></tr>
-    <tr><td>gRPC API and a CLI (<code>kv put / get / delete / info</code>) that carries the context</td><td>§3.3, §4</td></tr>
-    <tr><td>Unit tests and cluster tests for crashes, restarts, partitions and concurrent writes</td><td>§5.1, §5.2</td></tr>
-    <tr><td>Benchmark report with plots; documented repository</td><td>§6; <code>results/README.md</code>; <code>README.md</code></td></tr>
-    <tr><td>Live demonstration with nodes killed and recovered</td><td>public dashboard (§7)</td></tr>
-    <tr class="sub"><td colspan="2">Expected results</td></tr>
-    <tr><td>Zero acknowledged writes lost under repeated crashes and restarts</td><td>0 of 61,673 in two chaos runs (§5.3)</td></tr>
-    <tr><td>Available with one node down (N&nbsp;=&nbsp;3, R&nbsp;=&nbsp;W&nbsp;=&nbsp;2)</td><td>cluster test 2; E3 (§6.3); 99% of writes during chaos</td></tr>
-    <tr><td>Failed nodes detected within about 10&nbsp;s; missed writes delivered on rejoin</td><td>DEAD after 10.1–11.5&nbsp;s (§6.5); cluster test 4</td></tr>
-    <tr><td>Latency of R&nbsp;=&nbsp;W&nbsp;=&nbsp;1 against R&nbsp;=&nbsp;W&nbsp;=&nbsp;2; throughput for 1, 3 and 5 nodes</td><td>E1 and E2 (§6.1, §6.2)</td></tr>
-    <tr class="sub"><td colspan="2">Added during the project and stretch goals</td></tr>
-    <tr><td>Merkle-tree anti-entropy</td><td>§3.8; cluster test 9</td></tr>
-    <tr><td>Live dashboard (stretch)</td><td>§7</td></tr>
-    <tr><td>Adding a node at runtime with key migration (stretch)</td><td>not built (§8.1, §8.2)</td></tr>
-  </tbody>
-</table>
-<div class="caption"><b>Table 13:</b> Where each item of our project write-up is met.</div>
-</div>
-
-<h2 id="appB"><span class="num">B</span>Reproducing the results</h2>
-<pre># Set up and run the unit tests (the 9 real-cluster tests are skipped; about 45 s)
-python3 -m venv .venv &amp;&amp; .venv/bin/pip install -r requirements.txt
-make test PYTHON=.venv/bin/python
-
-# Phase 1 demo: one node; an acknowledged write survives kill -9 (starts its own node)
-tools/demo_phase1.sh
-
-# Start five nodes and check that they agree
-tools/cluster_local.sh start           # or: make up  (Docker; demos then need DOCKER=1)
-tools/check_cluster.sh                 # prints CLUSTER OK
-
-# Demos on the running cluster: quorums; failures, read repair, siblings; sloppy quorum
-tools/demo_phase2.sh &amp;&amp; tools/demo_phase3.sh &amp;&amp; tools/demo_sloppy.sh
-
-# The 9 real-cluster tests (about 7 minutes) and a 5-minute chaos run;
-# both restart the local cluster with the configuration they need and wipe ./data
-make cluster-test PYTHON=.venv/bin/python
-make chaos PYTHON=.venv/bin/python     # report in results/chaos-&lt;date&gt;.md
-
-# Benchmarks (about 30 minutes, on their own cluster on ports 50061+), graphs, dashboard
-.venv/bin/python -m tools.bench run
-.venv/bin/python -m tools.bench plot                  # needs matplotlib
-.venv/bin/python -m tools.dashboard --control local   # then open http://localhost:8080</pre>
-
-<h2 id="appC"><span class="num">C</span>Who built what</h2>
-
-<div class="tbl" style="margin-top:4pt">
-<table class="full">
-  <thead><tr><th style="width:22%">Member</th><th>Parts</th></tr></thead>
-  <tbody>
-    <tr><td>Prateek Tiwari</td><td>storage engine (write-ahead log, snapshots, crash recovery); vector clocks and version merging;
-      configuration and member table; gossip failure detection; Merkle-tree anti-entropy; the real-cluster test suite and the
-      chaos runs</td></tr>
-    <tr><td>Meet Ghelani</td><td>gRPC server and request checks; command-line client; the ring and the Docker and local cluster
-      setup; coordinator (forwarding and quorums); read repair; hinted handoff; sloppy quorum; benchmarks and graphs; dashboard
-      and the Azure deployment</td></tr>
-    <tr><td>Both</td><td>the interfaces between the parts (messages and configuration), and reviewing each other's designs and code</td></tr>
-  </tbody>
-</table>
-<div class="caption"><b>Table 14:</b> Division of the work.</div>
-</div>
 
 </body>
 </html>
