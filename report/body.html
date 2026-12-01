@@ -596,36 +596,73 @@ from memory every round (about 60&nbsp;ms for 10,000 keys) and never stored, so 
 matplotlib for the graphs. The project targets Python 3.11, the version in the Docker image; the test and chaos runs in
 this report used Python 3.12.</p>
 
+<p>Table&nbsp;6 lists every file of the submission, grouped by folder. The node itself
+(<code>dynamo/</code>) is about 2,300 lines. The gRPC code generated from the <code>.proto</code> file is not included;
+<code>make proto</code> creates it.</p>
+
 <div class="tbl split">
 <table class="full">
-  <thead><tr><th style="width:38%">File</th><th>What it does</th><th class="r">Lines</th></tr></thead>
+  <thead><tr><th style="width:37%">File</th><th>What it does</th><th class="r">Lines</th></tr></thead>
   <tbody>
-    <tr><td><code>dynamo/coordinator.py</code></td><td>routing, forwarding, quorum wait, sloppy quorum, read repair</td><td class="r">418</td></tr>
-    <tr><td><code>dynamo/storage.py</code></td><td>data in memory, write-ahead log, snapshots, hints</td><td class="r">384</td></tr>
-    <tr><td><code>dynamo/server.py</code></td><td>gRPC server, request checks, starting and stopping the parts</td><td class="r">233</td></tr>
-    <tr><td><code>dynamo/membership.py</code></td><td>member table, heartbeat ages, ALIVE / SUSPECT / DEAD</td><td class="r">210</td></tr>
-    <tr><td><code>dynamo/antientropy.py</code></td><td>anti-entropy rounds</td><td class="r">188</td></tr>
-    <tr><td><code>dynamo/vclock.py</code>, <code>version.py</code></td><td>vector clocks; merging versions; the client context</td><td class="r">245</td></tr>
-    <tr><td><code>dynamo/config.py</code></td><td>loads and checks <code>cluster.yaml</code></td><td class="r">108</td></tr>
-    <tr><td><code>dynamo/handoff.py</code></td><td>hint delivery loop</td><td class="r">102</td></tr>
-    <tr><td><code>dynamo/gossip.py</code></td><td>gossip loop</td><td class="r">74</td></tr>
-    <tr><td><code>dynamo/ring.py</code>, <code>merkle.py</code></td><td>consistent hashing; hash trees (pure functions)</td><td class="r">122</td></tr>
-    <tr><td><code>dynamo/replica.py</code>, <code>peers.py</code>, <code>wire.py</code>, <code>reqid.py</code></td><td>node-to-node handlers, channels, message conversion, request ids in logs</td><td class="r">232</td></tr>
-    <tr><td><code>client/cli.py</code></td><td>the <code>kv</code> command</td><td class="r">291</td></tr>
-    <tr><td><code>proto/dynamo/dynamo.proto</code></td><td>all messages and services</td><td class="r">183</td></tr>
-    <tr class="mid"><td><code>tools/</code></td><td>cluster scripts, chaos runs, benchmarks, dashboard, demo scripts</td><td class="r">3,300</td></tr>
-    <tr><td><code>tests/</code></td><td>449 automated tests</td><td class="r">5,910</td></tr>
+    <tr class="sub"><td colspan="3">The node (<code>dynamo/</code>)</td></tr>
+    <tr><td><code>server.py</code></td><td>starts a node: gRPC server, request checks, starting and stopping the parts</td><td class="r">233</td></tr>
+    <tr><td><code>coordinator.py</code></td><td>routing, forwarding, quorum wait, sloppy quorum, read repair</td><td class="r">418</td></tr>
+    <tr><td><code>replica.py</code></td><td>answers the other nodes' calls (<code>NodeService</code>)</td><td class="r">65</td></tr>
+    <tr><td><code>storage.py</code></td><td>data in memory, write-ahead log, snapshots, hints</td><td class="r">384</td></tr>
+    <tr><td><code>ring.py</code></td><td>consistent hashing; the owners of a key</td><td class="r">61</td></tr>
+    <tr><td><code>vclock.py</code></td><td>vector clocks: advance, compare, merge, prune</td><td class="r">130</td></tr>
+    <tr><td><code>version.py</code></td><td>merging versions, siblings, the client context</td><td class="r">115</td></tr>
+    <tr><td><code>membership.py</code></td><td>member table, heartbeat ages, ALIVE / SUSPECT / DEAD</td><td class="r">210</td></tr>
+    <tr><td><code>gossip.py</code></td><td>gossip loop</td><td class="r">74</td></tr>
+    <tr><td><code>handoff.py</code></td><td>hint delivery loop</td><td class="r">102</td></tr>
+    <tr><td><code>merkle.py</code></td><td>hash trees (pure functions)</td><td class="r">61</td></tr>
+    <tr><td><code>antientropy.py</code></td><td>anti-entropy rounds</td><td class="r">188</td></tr>
+    <tr><td><code>config.py</code></td><td>loads and checks the cluster configuration</td><td class="r">108</td></tr>
+    <tr><td><code>peers.py</code>, <code>wire.py</code>, <code>reqid.py</code></td><td>channels to other nodes; message conversion; request ids in log lines</td><td class="r">167</td></tr>
+    <tr class="sub"><td colspan="3">Interface and client</td></tr>
+    <tr><td><code>proto/dynamo/dynamo.proto</code></td><td>all messages and services (Table&nbsp;2)</td><td class="r">183</td></tr>
+    <tr><td><code>client/cli.py</code></td><td>the <code>kv</code> command: put, get, delete, info, locate, local-get</td><td class="r">291</td></tr>
+    <tr class="sub"><td colspan="3">Configuration and build (top folder)</td></tr>
+    <tr><td><code>cluster.yaml</code>, <code>cluster.local.yaml</code></td><td>node list and settings, for Docker and for local processes</td><td></td></tr>
+    <tr><td><code>cluster.single.yaml</code></td><td>one node with N&nbsp;=&nbsp;R&nbsp;=&nbsp;W&nbsp;=&nbsp;1, for the single-node demo</td><td></td></tr>
+    <tr><td><code>cluster.nosloppy.yaml</code>, <code>cluster.local.nosloppy.yaml</code>, <code>docker-compose.nosloppy.yml</code></td><td>the same cluster with the sloppy quorum off (cluster test 3)</td><td></td></tr>
+    <tr><td><code>Dockerfile</code>, <code>docker-compose.yml</code></td><td>one image for every node; the five-node cluster, each node with its own data folder</td><td></td></tr>
+    <tr><td><code>Makefile</code></td><td>targets <code>proto</code>, <code>test</code>, <code>run</code>, <code>up</code>, <code>down</code>, <code>cluster-test</code>, <code>chaos</code></td><td></td></tr>
+    <tr><td><code>requirements.txt</code>, <code>pyproject.toml</code></td><td>Python packages; package settings, the <code>kv</code> command and the test settings</td><td></td></tr>
+    <tr><td><code>README.md</code></td><td>overview and the live demo address</td><td></td></tr>
+    <tr class="sub"><td colspan="3">Tools (<code>tools/</code>)</td></tr>
+    <tr><td><code>cluster_local.sh</code>, <code>check_cluster.sh</code></td><td>start, stop or kill the five nodes as local processes; check that all nodes agree</td><td class="r">119</td></tr>
+    <tr><td><code>demo_phase1.sh</code>, <code>demo_phase2.sh</code>, <code>demo_phase3.sh</code>, <code>demo_sloppy.sh</code></td><td>scripted demos: crash safety of one node; quorums; failure detection, read repair and siblings; sloppy quorum and hinted handoff</td><td class="r">362</td></tr>
+    <tr><td><code>cluster_control.py</code></td><td>crashes, stops, freezes and restarts nodes of a real cluster (local or Docker)</td><td class="r">345</td></tr>
+    <tr><td><code>chaos.py</code></td><td>the chaos run and its no-loss check (Section&nbsp;5.3)</td><td class="r">437</td></tr>
+    <tr><td><code>bench.py</code></td><td>the benchmarks and their graphs (Section&nbsp;6)</td><td class="r">717</td></tr>
+    <tr><td><code>dashboard.py</code>, <code>dashboard.html</code></td><td>the web dashboard (Section&nbsp;7)</td><td class="r">1,320</td></tr>
+    <tr class="sub"><td colspan="3">Tests (<code>tests/</code>)</td></tr>
+    <tr><td><code>test_*.py</code>, <code>conftest.py</code></td><td>440 unit and in-process cluster tests (Section&nbsp;5.1)</td><td class="r">5,607</td></tr>
+    <tr><td><code>cluster/</code></td><td>the 9 tests on five real node processes (Section&nbsp;5.2)</td><td class="r">303</td></tr>
+    <tr class="sub"><td colspan="3">Results (<code>results/</code>)</td></tr>
+    <tr><td><code>bench.csv</code>, <code>timeline.csv</code>, <code>machine.txt</code>, <code>README.md</code></td><td>raw benchmark numbers, the test machine, and a summary (Section&nbsp;6)</td><td></td></tr>
+    <tr><td><code>nrw.png</code>, <code>cluster_size.png</code>, <code>killed.png</code>, <code>timeline.png</code></td><td>the graphs of Figures 4–7</td><td></td></tr>
+    <tr><td><code>chaos-*.md</code>, <code>chaos-*.json</code></td><td>the reports of the two chaos runs (Table&nbsp;9)</td><td></td></tr>
+    <tr class="sub"><td colspan="3">Report (top folder)</td></tr>
+    <tr><td><code>dynamoDB_report.pdf</code></td><td>this report</td><td></td></tr>
   </tbody>
 </table>
-<div class="caption"><b>Table 6:</b> Code layout (generated gRPC code not counted). The node itself is about 2,300 lines.</div>
+<div class="caption"><b>Table 6:</b> The files of the submission. Lines are counted for code and scripts only.</div>
 </div>
 
-<p class="noindent">Starting a cluster and using it takes a few commands:</p>
-<pre>make up                                    # 5 nodes in Docker Compose, ports 50051-50055
+<div class="keep">
+<p class="noindent">Setting up, testing and running the cluster:</p>
+<pre>pip install -r requirements.txt            # Python 3.11 or 3.12
+make proto                                 # generate the gRPC code from the .proto file
+make test                                  # the 440 unit and in-process tests, about 45 s
+make up                                    # 5 nodes in Docker Compose, ports 50051-50055
 tools/cluster_local.sh start               # or the same 5 nodes as local processes
 python -m client.cli --node localhost:50051 put cart:42 book
 python -m client.cli --node localhost:50054 get cart:42       # any node can answer
-python -m client.cli --node localhost:50052 info              # node2's view of all members</pre>
+python -m client.cli --node localhost:50052 info              # node2's view of all members
+make cluster-test                          # the 9 tests on the real cluster, about 7 minutes</pre>
+</div>
 
 <p class="noindent">The configuration file <code>cluster.yaml</code> holds the node list and every setting:
 N&nbsp;=&nbsp;3, R&nbsp;=&nbsp;2, W&nbsp;=&nbsp;2, 32 virtual nodes, 500&nbsp;ms per call, 1.5&nbsp;s per request, gossip every

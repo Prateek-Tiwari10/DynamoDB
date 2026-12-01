@@ -116,6 +116,7 @@ tbody tr:last-child td { border-bottom: 1pt solid var(--rule); }
 th { font-weight: bold; padding: 3.2pt 7pt; vertical-align: bottom; }
 td { padding: 2.2pt 7pt; vertical-align: top; }
 tr.sub td { font-style: italic; padding-top: 4pt; }
+tr.sub { break-after: avoid; page-break-after: avoid; }
 tr.mid td { border-top: 0.5pt solid var(--rule); }
 td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
 td.c, th.c { text-align: center; }

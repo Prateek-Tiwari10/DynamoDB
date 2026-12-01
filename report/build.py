@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-OUT = HERE / "Dynamo_KV_Store_Final_Report.pdf"
+OUT = HERE / "dynamoDB_report.pdf"
 CHROME = "google-chrome"
 
 HEADING = re.compile(
