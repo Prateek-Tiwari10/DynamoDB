@@ -1,0 +1,156 @@
+/* Print stylesheet for the final report (rendered to PDF with headless Chrome). */
+
+@font-face { font-family: "LM Roman"; src: url("fonts/lmroman10-regular.otf"); font-weight: normal; font-style: normal; }
+@font-face { font-family: "LM Roman"; src: url("fonts/lmroman10-bold.otf"); font-weight: bold; font-style: normal; }
+@font-face { font-family: "LM Roman"; src: url("fonts/lmroman10-italic.otf"); font-weight: normal; font-style: italic; }
+@font-face { font-family: "LM Roman"; src: url("fonts/lmroman10-bolditalic.otf"); font-weight: bold; font-style: italic; }
+@font-face { font-family: "LM Roman 12"; src: url("fonts/lmroman12-regular.otf"); font-weight: normal; }
+@font-face { font-family: "LM Roman 12"; src: url("fonts/lmroman12-bold.otf"); font-weight: bold; }
+@font-face { font-family: "LM Roman 17"; src: url("fonts/lmroman17-regular.otf"); font-weight: normal; }
+@font-face { font-family: "LM Mono"; src: url("fonts/lmmono10-regular.otf"); }
+
+:root {
+  --serif: "LM Roman", "P052", "Nimbus Roman", serif;
+  --mono: "LM Mono", "Nimbus Mono PS", monospace;
+  --rule: #000;
+  --code-bg: #f3f4f6;
+  --code-border: #d9dce1;
+}
+
+@page {
+  size: A4;
+  margin: 27mm 26mm 24mm 26mm;
+  @top-left {
+    content: "Dynamo-Style Distributed Key-Value Store";
+    font-family: "LM Roman", serif; font-size: 9.5pt;
+    vertical-align: bottom; padding-bottom: 2.5pt; margin-bottom: 12pt;
+    border-bottom: 0.6pt solid #000; width: 50%;
+  }
+  @top-right {
+    content: "Prateek Tiwari · Meet Ghelani";
+    font-family: "LM Roman", serif; font-size: 9.5pt; text-align: right;
+    vertical-align: bottom; padding-bottom: 2.5pt; margin-bottom: 12pt;
+    border-bottom: 0.6pt solid #000; width: 50%;
+  }
+  @bottom-center {
+    content: counter(page);
+    font-family: "LM Roman", serif; font-size: 10pt;
+  }
+}
+
+html { background: #fff; }
+body {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 10.6pt;
+  line-height: 1.38;
+  color: #000;
+  background: #fff;
+  text-align: justify;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  font-kerning: normal;
+}
+
+p { margin: 0 0 0; }
+p + p { text-indent: 1.4em; }
+p.noindent, p.lead { text-indent: 0; }
+
+h1.page-title {
+  font-family: "LM Roman 12", var(--serif);
+  font-size: 15pt; font-weight: bold; margin: 0 0 10pt; text-align: left;
+}
+h2 {
+  font-family: "LM Roman 12", var(--serif);
+  font-size: 14.2pt; font-weight: bold;
+  margin: 20pt 0 8pt; text-align: left;
+  break-after: avoid; page-break-after: avoid;
+}
+h2 .num { display: inline-block; min-width: 1.6em; }
+h3 {
+  font-family: "LM Roman 12", var(--serif);
+  font-size: 11.6pt; font-weight: bold;
+  margin: 14pt 0 5pt; text-align: left;
+  break-after: avoid; page-break-after: avoid;
+}
+h3 .num { display: inline-block; min-width: 2.3em; }
+h4 { font-size: 10.6pt; font-weight: bold; margin: 10pt 0 3pt; break-after: avoid; }
+
+.runin { font-weight: bold; margin-right: 0.5em; }
+p.para { margin-top: 8pt; text-indent: 0; }
+
+ul, ol { margin: 5pt 0 6pt; padding-left: 1.7em; }
+li { margin: 0 0 3.5pt; }
+ul li::marker { content: "•  "; }
+ol li { padding-left: 0.2em; }
+
+code, .mono { font-family: var(--mono); font-size: 0.93em; }
+a { color: #000; text-decoration: none; }
+.url { font-family: var(--mono); font-size: 0.95em; }
+
+pre {
+  font-family: var(--mono);
+  font-size: 8.6pt; line-height: 1.32;
+  background: var(--code-bg);
+  border: 0.5pt solid var(--code-border);
+  padding: 6pt 8pt; margin: 8pt 0 10pt;
+  white-space: pre-wrap; text-align: left;
+  break-inside: avoid;
+}
+
+/* booktabs-style tables */
+.tbl { margin: 12pt 0 12pt; break-inside: avoid; page-break-inside: avoid; }
+.tbl.split, .tbl.split table { break-inside: auto; page-break-inside: auto; }
+tr { break-inside: avoid; page-break-inside: avoid; }
+.tbl .caption { break-before: avoid; page-break-before: avoid; }
+table {
+  border-collapse: collapse;
+  margin: 0 auto;
+  font-size: 9.4pt; line-height: 1.28;
+  text-align: left;
+}
+table.full { width: 100%; }
+thead tr:first-child th { border-top: 1pt solid var(--rule); }
+thead tr:last-child th { border-bottom: 0.6pt solid var(--rule); }
+tbody tr:last-child td { border-bottom: 1pt solid var(--rule); }
+th { font-weight: bold; padding: 3.2pt 7pt; vertical-align: bottom; }
+td { padding: 2.2pt 7pt; vertical-align: top; }
+tr.sub td { font-style: italic; padding-top: 4pt; }
+tr.mid td { border-top: 0.5pt solid var(--rule); }
+td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
+td.c, th.c { text-align: center; }
+th.grp { text-align: center; border-bottom: 0.5pt solid var(--rule); padding-bottom: 2pt; }
+thead tr:first-child th.grp { border-top: 1pt solid var(--rule); }
+td.mono, td code { font-family: var(--mono); font-size: 8.8pt; }
+.caption {
+  font-size: 9.3pt; line-height: 1.3; margin: 7pt auto 0;
+  text-align: justify; max-width: 100%;
+}
+.caption b { font-weight: bold; margin-right: 0.3em; }
+.tbl .caption { text-align: center; }
+.tbl .caption.left { text-align: justify; }
+
+figure { margin: 12pt 0 12pt; break-inside: avoid; page-break-inside: avoid; text-align: center; }
+figure img { max-width: 100%; display: block; margin: 0 auto; }
+figure svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+figure .caption { text-align: justify; }
+
+.keep { break-inside: avoid; page-break-inside: avoid; }
+.pagebreak { break-before: page; page-break-before: always; }
+.small { font-size: 9.3pt; }
+.muted { color: #333; }
+
+/* table of contents */
+.toc { margin-top: 6pt; }
+.toc .row { display: flex; align-items: baseline; margin: 0; }
+.toc .row.sec { font-weight: bold; margin-top: 11pt; }
+.toc .row.sub { padding-left: 1.6em; margin-top: 2.5pt; }
+.toc .n { display: inline-block; min-width: 1.6em; }
+.toc .row.sub .n { min-width: 2.3em; }
+.toc .dots { flex: 1; border-bottom: 1pt dotted #555; margin: 0 6pt; transform: translateY(-3pt); }
+.toc .row.sec .dots { border-bottom: none; }
+.toc .pg { min-width: 1.4em; text-align: right; font-variant-numeric: tabular-nums; }
+
+.summary-list li { margin-bottom: 6pt; }
+.links { margin-top: 12pt; }
+.links td { padding: 2pt 8pt 2pt 0; }

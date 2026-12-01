@@ -1,0 +1,1075 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dynamo KV Final Report</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ============================== SUMMARY ============================== -->
+<h1 class="page-title">Summary</h1>
+
+<p class="noindent">We built a key-value store in the style of Amazon's Dynamo. It runs as five identical
+nodes: there is no leader, and any node can take a request for any key. Each key is stored on three
+of the five nodes, chosen by consistent hashing. Clients and nodes talk to each other over gRPC. A
+node writes every change to a log on disk before it answers, so data survives crashes. When a node
+fails, the others notice it by themselves, keep accepting reads and writes, and bring the node's
+copies up to date when it comes back.</p>
+
+<p>Every key has N&nbsp;=&nbsp;3 copies, and a client chooses per request how many copies must answer
+(R for reads, W for writes). The main results:</p>
+
+<ul class="summary-list">
+  <li><b>No acknowledged write was lost.</b> In two 5-minute chaos runs we crashed, stopped or froze a
+  random node 31 times while 8 clients wrote and read. Of the 61,673 writes the store confirmed, none was
+  lost, and all copies were identical again 22–26&nbsp;s after the last fault.</li>
+  <li><b>It stays available with a node down.</b> During the chaos runs 99.0–99.1% of writes were
+  acknowledged. With one of the five nodes down, the benchmark served every request at about 10% lower
+  throughput.</li>
+  <li><b>Failures are noticed in about 5 and 10 seconds.</b> On the real cluster, a crashed node was
+  SUSPECT in every other node's view after 5.1–6.6&nbsp;s and DEAD after 10.1–11.5&nbsp;s, and was ALIVE
+  again within 2&nbsp;s of a restart. No central node decides this; each node judges the others by itself.</li>
+  <li><b>Quorums cost latency, as expected.</b> On one laptop the median request took 5.3&nbsp;ms when
+  the coordinator waited for one copy (R&nbsp;=&nbsp;W&nbsp;=&nbsp;1) and 9.6&nbsp;ms when it waited for two
+  (R&nbsp;=&nbsp;W&nbsp;=&nbsp;2).</li>
+  <li><b>Copies repair themselves in three ways.</b> Hinted handoff covers short outages, read repair
+  fixes copies when a key is read, and Merkle-tree anti-entropy finds differences nobody reads: a key
+  written to only one of its three nodes reached the other two in 18&nbsp;s, without any read.</li>
+  <li><b>It runs live.</b> The five nodes have run around the clock on an Azure virtual machine since
+  22&nbsp;November 2026, with a public web dashboard where anyone can kill a node and watch the cluster
+  react.</li>
+</ul>
+
+<!-- ============================== CONTENTS ============================== -->
+<h1 class="page-title pagebreak">Contents</h1>
+<nav class="toc" id="toc"><!-- TOC --></nav>
+
+<!-- ============================== 1 INTRODUCTION ============================== -->
+<h2 id="s1" class="pagebreak"><span class="num">1</span>Introduction</h2>
+
+<p class="noindent">Services such as shopping carts and session stores must accept writes even when
+servers fail or the network misbehaves. Amazon's Dynamo [1] showed how to do this by giving up strict
+consistency in favour of availability: every key is copied to several nodes, any node can take any
+request, and conflicting versions are kept and shown to the client instead of being silently dropped.</p>
+
+<p>This project builds a small but complete version of that design in Python: five nodes, run either
+in Docker or as local processes. We kept each mechanism simple enough to explain line by line, and put
+our effort into making it correct under failures and into testing it on a real cluster.</p>
+
+<p class="para"><span class="runin">What our project write-up promised.</span></p>
+<ul>
+  <li>Spread keys evenly with consistent hashing and virtual nodes, so that adding or removing a node
+  moves only about 1/<i>n</i> of the keys.</li>
+  <li>Store each key on N&nbsp;=&nbsp;3 nodes, with read and write quorums that can be chosen per request
+  (default N/R/W&nbsp;=&nbsp;3/2/2, so that R&nbsp;+&nbsp;W&nbsp;&gt;&nbsp;N).</li>
+  <li>Detect concurrent writes with vector clocks and keep both versions as siblings instead of losing one.</li>
+  <li>Detect failures with gossip (ALIVE → SUSPECT → DEAD), stay writable with a sloppy quorum and hinted
+  handoff, and fix stale copies with read repair.</li>
+  <li>Never lose an acknowledged write: a write-ahead log with <code>fsync</code>, snapshots, and
+  tombstones for deletes.</li>
+  <li>Measure throughput and p50/p99 latency for several quorum settings and cluster sizes, and test
+  correctness while failures are injected.</li>
+</ul>
+
+<p class="noindent">We did all of this. During the project we also added Merkle-tree anti-entropy, which
+the write-up did not promise: without it, two copies that drift apart are only repaired when someone
+reads the key. Of the two stretch goals we built the live dashboard, but not adding nodes while the
+cluster runs. Appendix&nbsp;A shows where each item is met.</p>
+
+<!-- ============================== 2 BACKGROUND ============================== -->
+<h2 id="s2"><span class="num">2</span>Background</h2>
+
+<p class="noindent">Table&nbsp;1 explains the terms we use in the rest of the report.</p>
+
+<div class="tbl split">
+<table class="full">
+  <thead><tr><th style="width:24%">Term</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td>node</td><td>One server process. All five run the same code; none of them is special.</td></tr>
+    <tr><td>ring, virtual node</td><td>Keys and nodes are placed on a circle of 2<sup>32</sup> positions by
+      hashing (MD5). Each node takes 32 positions on it, its <i>virtual nodes</i>, which spreads the keys evenly.</td></tr>
+    <tr><td>owners (preference list)</td><td>The N nodes that store a key: walk clockwise from the key's
+      position and take the first N different nodes.</td></tr>
+    <tr><td>coordinator</td><td>The owner that handles a request: it writes or reads its own copy and asks
+      the other owners.</td></tr>
+    <tr><td>N, R, W</td><td>N copies of every key (3). A read waits for R answers and a write for W
+      acknowledgements (both 2 by default). With R&nbsp;+&nbsp;W&nbsp;&gt;&nbsp;N every read overlaps every write.</td></tr>
+    <tr><td>vector clock</td><td>A small map {node: counter} attached to every version. Comparing two clocks
+      tells whether one version replaced the other or whether they were written concurrently.</td></tr>
+    <tr><td>siblings, context</td><td>Concurrent versions are all kept (<i>siblings</i>) and all returned by
+      a read, together with a <i>context</i>: their merged clock. The client sends the context back with
+      its next write to say which versions that write replaces.</td></tr>
+    <tr><td>tombstone</td><td>A delete is stored as a version marked "deleted", so it replaces older copies
+      on other nodes like any other write.</td></tr>
+    <tr><td>gossip, heartbeat</td><td>Every second each node raises its own heartbeat counter and swaps its
+      member table with one random node. A member whose heartbeat stops rising becomes SUSPECT after
+      5&nbsp;s and DEAD after 10&nbsp;s.</td></tr>
+    <tr><td>sloppy quorum, hint</td><td>When an owner is down, another node (a <i>stand-in</i>) takes the write
+      as a <i>hint</i> for that owner, and its acknowledgement counts toward W.</td></tr>
+    <tr><td>hinted handoff</td><td>The stand-in sends the hint to the owner when the owner is ALIVE again.</td></tr>
+    <tr><td>read repair</td><td>After a read, the coordinator sends the newest versions to owners that answered
+      with older ones.</td></tr>
+    <tr><td>anti-entropy, Merkle tree</td><td>In the background, two nodes compare hash trees of the keys they
+      both own and exchange only the parts that differ.</td></tr>
+    <tr><td>write-ahead log, snapshot</td><td>Each change is appended to a log file and forced to disk before
+      the client gets OK. A snapshot is a copy of all data, which lets the log be cleared.</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 1:</b> Terms used in this report.</div>
+</div>
+
+<p class="noindent">Two facts shape the whole design. First, the system chooses availability over strict
+consistency: a write succeeds as long as W nodes store it, even if some of them are stand-ins, and the
+copies are brought back in line later. A read can therefore briefly see an older value, but an
+acknowledged write is never thrown away. Second, every way data is copied between nodes (a normal
+write, a retry, a hint, a read repair or an anti-entropy exchange) ends in the same merge step on the
+receiving node, and that step gives the same result in any order and any number of times. This is what
+makes it safe to repair copies from several directions at once.</p>
+
+<!-- ============================== 3 HOW IT WORKS ============================== -->
+<h2 id="s3"><span class="num">3</span>How the system works</h2>
+
+<h3 id="s3-1"><span class="num">3.1</span>The parts</h3>
+
+<p class="noindent">The cluster is five identical nodes (Figure&nbsp;1). Each node is one Python process
+with one gRPC port that serves two services: <code>KVStore</code> for clients and
+<code>NodeService</code> for the other nodes. Inside a node:</p>
+<ul>
+  <li><b>Server</b> starts the gRPC server, checks every request (key 1–256 bytes, value at most 1&nbsp;MiB,
+  R and W between 1 and N) and connects the other parts.</li>
+  <li><b>Coordinator</b> routes a client request to the right node, runs the quorum wait, and starts read repair.</li>
+  <li><b>Replica</b> answers the other nodes' calls: store a version, read a key, gossip, compare trees.</li>
+  <li><b>Ring</b> knows which nodes own each key. Every node builds the same ring from <code>cluster.yaml</code>.</li>
+  <li><b>Storage</b> holds the data in memory, with the write-ahead log and snapshots on disk, and also the
+  hints this node keeps for others.</li>
+  <li><b>Background loops</b>: gossip (every 1&nbsp;s), hint delivery (every 5&nbsp;s, and at once when an
+  owner comes back) and anti-entropy (every 10&nbsp;s).</li>
+</ul>
+<p class="noindent">A command-line client, <code>kv</code>, sends put, get and delete to any node. It keeps the
+last context of each key in a local file, so a put after a get automatically says which version it replaces.</p>
+
+<figure>
+<svg viewBox="0 0 680 270" width="640" xmlns="http://www.w3.org/2000/svg" font-family="LM Roman, serif" font-size="11.5">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#000"/>
+    </marker>
+    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect x="138" y="6" width="538" height="258" rx="9" fill="none" stroke="#888" stroke-dasharray="5 4"/>
+  <text x="150" y="23" font-size="10.5" font-style="italic" fill="#444">The five nodes: all run the same code and gossip with each other every second</text>
+
+  <rect x="2" y="112" width="86" height="48" rx="4" fill="#fff" stroke="#000"/>
+  <text x="45" y="132" text-anchor="middle" font-weight="bold">Client</text>
+  <text x="45" y="149" text-anchor="middle" font-size="10">kv command</text>
+
+  <rect x="152" y="112" width="104" height="48" rx="4" fill="#fff" stroke="#000"/>
+  <text x="204" y="132" text-anchor="middle" font-weight="bold">Node X</text>
+  <text x="204" y="149" text-anchor="middle" font-size="10">any node</text>
+
+  <rect x="318" y="100" width="150" height="72" rx="4" fill="#e8f0fb" stroke="#000"/>
+  <text x="393" y="120" text-anchor="middle" font-weight="bold">Coordinator</text>
+  <text x="393" y="137" text-anchor="middle" font-size="10">first ALIVE owner of the key</text>
+  <text x="393" y="153" text-anchor="middle" font-size="10">own copy first: log + fsync</text>
+
+  <rect x="548" y="40" width="116" height="44" rx="4" fill="#fff" stroke="#000"/>
+  <text x="606" y="59" text-anchor="middle" font-weight="bold">Owner 2</text>
+  <text x="606" y="75" text-anchor="middle" font-size="10">stores a copy</text>
+
+  <rect x="548" y="114" width="116" height="44" rx="4" fill="#fff" stroke="#000"/>
+  <text x="606" y="133" text-anchor="middle" font-weight="bold">Owner 3</text>
+  <text x="606" y="149" text-anchor="middle" font-size="10">stores a copy</text>
+
+  <rect x="548" y="204" width="116" height="46" rx="4" fill="#fff" stroke="#555" stroke-dasharray="5 3"/>
+  <text x="606" y="223" text-anchor="middle" font-weight="bold">Stand-in</text>
+  <text x="606" y="240" text-anchor="middle" font-size="10">keeps a hint</text>
+
+  <line x1="88" y1="128" x2="150" y2="128" stroke="#000" marker-end="url(#ah)"/>
+  <text x="117" y="121" text-anchor="middle" font-size="10">Put / Get</text>
+  <line x1="152" y1="146" x2="90" y2="146" stroke="#000" marker-end="url(#ah)"/>
+  <text x="117" y="159" text-anchor="middle" font-size="10">reply</text>
+
+  <line x1="256" y1="128" x2="316" y2="128" stroke="#000" marker-end="url(#ah)"/>
+  <text x="287" y="121" text-anchor="middle" font-size="10">Forward</text>
+  <line x1="318" y1="146" x2="258" y2="146" stroke="#000" marker-end="url(#ah)"/>
+
+  <line x1="468" y1="114" x2="546" y2="67" stroke="#000" marker-end="url(#ah)"/>
+  <line x1="468" y1="136" x2="546" y2="136" stroke="#000" marker-end="url(#ah)"/>
+  <text x="514" y="111" text-anchor="middle" font-size="10">ReplicaPut /</text>
+  <text x="514" y="123" text-anchor="middle" font-size="10">ReplicaGet</text>
+
+  <line x1="440" y1="172" x2="546" y2="222" stroke="#555" stroke-dasharray="5 3" marker-end="url(#ahg)"/>
+  <text x="430" y="206" text-anchor="middle" font-size="10" fill="#333">if Owner 3 is down:</text>
+  <text x="430" y="219" text-anchor="middle" font-size="10" fill="#333">write with hint_for = Owner 3</text>
+
+  <line x1="606" y1="204" x2="606" y2="160" stroke="#555" stroke-dasharray="5 3" marker-end="url(#ahg)"/>
+  <text x="612" y="180" font-size="10" fill="#333">hand-off</text>
+  <text x="612" y="192" font-size="10" fill="#333">when back</text>
+</svg>
+<div class="caption"><b>Figure 1:</b> How a write travels. The client may call any node; that node forwards
+the request to the key's first ALIVE owner, which coordinates it. The coordinator stores its own copy
+first, sends the version to the other two owners in parallel, and replies after W acknowledgements. The
+dashed path is used only when an owner is down: a stand-in keeps the write as a hint and hands it over
+when the owner is back.</div>
+</figure>
+
+<h3 id="s3-2"><span class="num">3.2</span>Placing keys on nodes</h3>
+
+<p class="noindent">A key's position on the ring is the MD5 hash of the key modulo 2<sup>32</sup>; a node's 32
+positions are the hashes of <code>node1#0</code>, <code>node1#1</code> and so on. To find a key's owners, a
+node walks clockwise from the key's position and takes the first N different nodes, skipping positions of
+nodes it already has (Figure&nbsp;2). Every node computes this by itself from the same configuration, so no
+node ever has to be asked who owns a key. Each node also gossips a fingerprint of its ring, so a node that
+was started with a different configuration is noticed at once.</p>
+
+<p>The ring never changes while the cluster runs. A DEAD node keeps its positions; being DEAD only changes
+where requests are sent and which node stands in for it. If the ring were rebuilt on every failure, a node
+that crashed and came back a few seconds later would move about a fifth of all keys twice, and nodes with
+different views of who is alive would disagree about owners. Dynamo makes the same choice. We chose 32
+positions per node by measurement (Section&nbsp;6.6).</p>
+
+<figure>
+<svg viewBox="0 0 600 320" width="480" xmlns="http://www.w3.org/2000/svg" font-family="LM Roman, serif" font-size="11.5">
+  <defs>
+    <marker id="ah2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#000"/>
+    </marker>
+  </defs>
+  <circle cx="180" cy="165" r="120" fill="none" stroke="#999" stroke-width="1.2"/>
+  <!-- clockwise walk from the key -->
+  <path d="M 264.9 160.6 A 85 85 0 0 1 194.8 248.7" fill="none" stroke="#000" stroke-width="1.1" marker-end="url(#ah2)"/>
+  <text x="222" y="196" font-size="10" font-style="italic" text-anchor="middle">walk</text>
+  <text x="222" y="208" font-size="10" font-style="italic" text-anchor="middle">clockwise</text>
+
+  <!-- positions: N1 blue, N2 orange, N3 green, N4 purple, N5 cyan -->
+  <g stroke="#fff" stroke-width="1">
+    <circle cx="180" cy="45" r="6.5" fill="#3b7ddd"/>
+    <circle cx="228.8" cy="55.4" r="6.5" fill="#2f9e44"/>
+    <circle cx="269.2" cy="84.7" r="6.5" fill="#15aabf"/>
+    <circle cx="294.1" cy="127.9" r="6.5" fill="#e8590c"/>
+    <circle cx="299.3" cy="177.5" r="6.5" fill="#9c36b5"/>
+    <circle cx="283.9" cy="225" r="6.5" fill="#e8590c"/>
+    <circle cx="250.5" cy="262.1" r="6.5" fill="#9c36b5"/>
+    <circle cx="204.9" cy="282.4" r="6.5" fill="#3b7ddd"/>
+    <circle cx="155.1" cy="282.4" r="6.5" fill="#2f9e44"/>
+    <circle cx="109.5" cy="262.1" r="6.5" fill="#15aabf"/>
+    <circle cx="76.1" cy="225" r="6.5" fill="#e8590c"/>
+    <circle cx="60.7" cy="177.5" r="6.5" fill="#3b7ddd"/>
+    <circle cx="65.9" cy="127.9" r="6.5" fill="#15aabf"/>
+    <circle cx="90.8" cy="84.7" r="6.5" fill="#2f9e44"/>
+    <circle cx="131.2" cy="55.4" r="6.5" fill="#9c36b5"/>
+  </g>
+  <!-- owners: solid ring; stand-in: dashed ring -->
+  <g fill="none" stroke="#000" stroke-width="1.3">
+    <circle cx="299.3" cy="177.5" r="10.5"/>
+    <circle cx="283.9" cy="225" r="10.5"/>
+    <circle cx="204.9" cy="282.4" r="10.5"/>
+    <circle cx="155.1" cy="282.4" r="10.5" stroke-dasharray="3 2.5"/>
+  </g>
+  <!-- owner order badges -->
+  <g font-size="9.5" font-weight="bold" text-anchor="middle">
+    <circle cx="281.4" cy="171.5" r="7" fill="#000"/><text x="281.4" y="174.9" fill="#fff">1</text>
+    <circle cx="266.5" cy="214.2" r="7" fill="#000"/><text x="266.5" y="217.6" fill="#fff">2</text>
+    <circle cx="199.5" cy="265.0" r="7" fill="#000"/><text x="199.5" y="268.4" fill="#fff">3</text>
+  </g>
+  <text x="244" y="252" font-size="9.5" font-style="italic" fill="#555" text-anchor="middle">skip</text>
+
+  <!-- labels -->
+  <g text-anchor="middle" dominant-baseline="central" font-size="11.5">
+    <text x="180" y="24">N1</text><text x="237.4" y="36.2">N3</text><text x="284.8" y="70.6">N5</text>
+    <text x="314.1" y="121.4">N2</text><text x="321.2" y="182">N4</text><text x="305.1" y="238.5">N2</text>
+    <text x="264.9" y="282.1">N4</text><text x="209.3" y="304.9">N1</text><text x="150.7" y="304.9">N3</text>
+    <text x="97.1" y="279.1">N5</text><text x="57.9" y="235.5">N2</text><text x="39.8" y="179.7">N1</text>
+    <text x="45.9" y="121.4">N5</text><text x="75.2" y="70.6">N3</text><text x="122.6" y="36.2">N4</text>
+  </g>
+  <!-- key -->
+  <path d="M 299.3 145.5 L 306.3 152.5 L 299.3 159.5 L 292.3 152.5 z" fill="#000"/>
+  <text x="312" y="156" font-size="10.5">hash(k)</text>
+
+  <!-- legend -->
+  <g font-size="12.5">
+    <circle cx="402" cy="52" r="6" fill="#3b7ddd"/><text x="414" y="56">node N1</text>
+    <circle cx="402" cy="72" r="6" fill="#e8590c"/><text x="414" y="76">node N2</text>
+    <circle cx="402" cy="92" r="6" fill="#2f9e44"/><text x="414" y="96">node N3</text>
+    <circle cx="402" cy="112" r="6" fill="#9c36b5"/><text x="414" y="116">node N4</text>
+    <circle cx="402" cy="132" r="6" fill="#15aabf"/><text x="414" y="136">node N5</text>
+    <path d="M 402 157 L 408 163 L 402 169 L 396 163 z" fill="#000"/><text x="414" y="167">position of key k</text>
+    <circle cx="402" cy="190" r="7" fill="#000"/><text x="402" y="193.5" fill="#fff" font-size="9.5" font-weight="bold" text-anchor="middle">1</text>
+    <text x="414" y="194">owners of k, in order</text>
+    <circle cx="402" cy="216" r="8" fill="none" stroke="#000" stroke-width="1.3" stroke-dasharray="3 2.5"/>
+    <text x="414" y="220">stand-in if an owner is down</text>
+  </g>
+</svg>
+<div class="caption"><b>Figure 2:</b> Finding a key's owners, with 3 of the 32 positions per node drawn.
+Walking clockwise from k gives N4, N2, then N4 again, which is skipped because N4 is already an owner, then
+N1. So k is stored on N4, N2 and N1, and N4 coordinates its writes while it is ALIVE. If one of them is down,
+the next different node, N3, stands in for it.</div>
+</figure>
+
+
+
+<h3 id="s3-3"><span class="num">3.3</span>Messages</h3>
+
+<p class="noindent">All messages are defined with Protocol Buffers in <code>proto/dynamo/dynamo.proto</code> and
+sent with gRPC. Table&nbsp;2 lists the calls.</p>
+
+<div class="tbl split">
+<table class="full">
+  <thead><tr><th style="width:31%">Call</th><th>Purpose</th></tr></thead>
+  <tbody>
+    <tr class="sub"><td colspan="2">Client calls (<code>KVStore</code>)</td></tr>
+    <tr><td><code>Put(key, value, context, w)</code></td><td>store a value; returns the new context and the nodes written to</td></tr>
+    <tr><td><code>Get(key, r)</code></td><td>read; returns every sibling value, one context, and the nodes read from</td></tr>
+    <tr><td><code>Delete(key, context, w)</code></td><td>store a tombstone</td></tr>
+    <tr><td><code>ClusterInfo</code>, <code>Locate</code>, <code>LocalGet</code></td><td>this node's member table and
+      key counts; a key's owners; what this node alone stores for a key (for demos and tests)</td></tr>
+    <tr class="sub"><td colspan="2">Node-to-node calls (<code>NodeService</code>)</td></tr>
+    <tr><td><code>Forward</code></td><td>hand a client request to the right coordinator</td></tr>
+    <tr><td><code>ReplicaPut</code></td><td>store one version; with <code>hint_for</code> set, store it as a hint for a down owner</td></tr>
+    <tr><td><code>ReplicaGet</code></td><td>return the versions this node holds for a key</td></tr>
+    <tr><td><code>Gossip</code></td><td>swap member tables (push-pull)</td></tr>
+    <tr><td><code>CompareTree</code>, <code>ExchangeBuckets</code></td><td>anti-entropy: compare tree roots, then swap the
+      buckets that differ</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 2:</b> The gRPC calls. Clients never call <code>NodeService</code>.</div>
+</div>
+
+<p class="noindent">Every answer carries a status: <code>OK</code>, <code>NOT_FOUND</code>,
+<code>QUORUM_FAILED</code> (fewer than R or W answers in time) or <code>INVALID</code> (for example
+W&nbsp;&gt;&nbsp;N). The value 0 of every enum means "not set", so a status or a member state that was
+never filled in can never be read as <code>OK</code> or <code>ALIVE</code>. Hint delivery reuses
+<code>ReplicaPut</code> with an empty <code>hint_for</code>: a separate delivery call would have done
+exactly the same thing.</p>
+
+<h3 id="s3-4"><span class="num">3.4</span>A write and a read, step by step</h3>
+
+<p class="para"><span class="runin">Put(key, value, context).</span></p>
+<ol>
+  <li>The client sends <code>Put</code> to any node X. X computes the key's owners. If X is not one of them,
+  it forwards the request to the first owner that is ALIVE in its view (SUSPECT ones next, DEAD ones as a
+  last resort). A node that receives a <code>Forward</code> always handles it itself, so a request is
+  forwarded at most once.</li>
+  <li>The coordinator builds the new vector clock (Section&nbsp;3.5) and stores its own copy (log line +
+  <code>fsync</code>), holding a lock for that key while it does both. Its own copy is the first
+  acknowledgement.</li>
+  <li>It sends <code>ReplicaPut</code> to the other owners in parallel. Each call may take at most
+  500&nbsp;ms, and the whole request has a budget of 1.5&nbsp;s.</li>
+  <li>As soon as W acknowledgements are in, it answers <code>OK</code> with the new context. Calls still
+  running are not cancelled; they finish in the background, so the third copy is usually written too.</li>
+  <li>If fewer than W acknowledgements arrive in time, the answer is <code>QUORUM_FAILED</code>. Copies that
+  were written stay (there is no rollback); the client may retry, and vector clocks make the retry safe.</li>
+</ol>
+
+<p class="noindent">The coordinator also gives up early. If fewer than W owners are ALIVE in its view (counting
+stand-ins when the sloppy quorum is on, Section&nbsp;3.8), it answers <code>QUORUM_FAILED</code> at once instead of
+waiting for timeouts; and if the acknowledgements so far plus the calls still running can no longer reach W, it
+stops waiting.</p>
+
+<p><b>Get(key)</b> works the same way with R. The coordinator reads its own copy, asks the other owners, and
+merges the answers: versions that another answer has replaced are dropped, and the rest are returned as
+siblings. If only tombstones are left the answer is <code>NOT_FOUND</code>, but it still carries a context,
+so that a later put replaces the tombstone instead of becoming its sibling. Owners that answer after the
+reply are still awaited in the background, for read repair (Section&nbsp;3.8).</p>
+
+<p><b>Who coordinates.</b> Only coordinators add entries to a vector clock, so the first owner coordinates
+every write of a key, which keeps clocks to a few entries. A read adds nothing to a clock, so any owner
+that receives it may coordinate it, which saves one hop.</p>
+
+<h3 id="s3-5"><span class="num">3.5</span>Versions and conflicts</h3>
+
+<p class="noindent">Every stored version carries a vector clock. Comparing two clocks counter by counter (a
+missing node counts as 0) gives one of four answers: BEFORE (no counter is larger and one is smaller),
+AFTER, EQUAL, or CONCURRENT (each is ahead somewhere). Table&nbsp;3 shows how a node uses them to store an
+incoming version.</p>
+
+<div class="tbl">
+<table style="width:86%">
+  <thead><tr><th style="width:44%">An existing version is …</th><th>What happens</th></tr></thead>
+  <tbody>
+    <tr><td>BEFORE the new version</td><td>it is dropped: the new version includes it</td></tr>
+    <tr><td>AFTER or EQUAL to the new version</td><td>the new version is ignored: the node already has it, or something newer</td></tr>
+    <tr><td>CONCURRENT with the new version</td><td>both are kept as siblings</td></tr>
+    <tr><td>(the key is new)</td><td>the new version is stored</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 3:</b> How a node stores an incoming version. If nothing changes, no log line is
+written. The result does not depend on the order in which versions arrive, or on how often each arrives.</div>
+</div>
+
+<p class="para"><span class="runin">The coordinator's counter.</span>The new clock is the merged context with the
+coordinator's own entry set to <i>max</i>(its entry in the context, the highest counter it already used for this
+key)&nbsp;+&nbsp;1. The second term matters: two clients that write with the same old context through the same
+coordinator must never get the same clock for different values.</p>
+
+<p class="para"><span class="runin">Siblings.</span>Two writes with the same old context through different
+coordinators produce two CONCURRENT versions. A read returns both values and one merged context; the client
+merges the values (for a cart, the union of its items) and writes the result with that context, which
+replaces both. A put without any context creates a sibling of whatever is stored; it never overwrites blindly.
+The context is sent as JSON with sorted keys rather than as a Protocol Buffers message, because Protocol
+Buffers decodes some random byte strings without an error, so a damaged context could not have been
+rejected reliably.</p>
+
+<p class="para"><span class="runin">Keeping clocks small.</span>A clock with more than 10 entries loses its oldest
+one (never the coordinator's own). Pruning can only make two ordered versions look concurrent, which adds a
+sibling; it can never lose a write. Since one coordinator handles each key's writes, our clocks rarely have more
+than three entries.</p>
+
+<p class="para"><span class="runin">A known limit.</span>Two concurrent writes through the <i>same</i> coordinator get
+counters <i>n</i> and <i>n</i>&nbsp;+&nbsp;1 and therefore look ordered, so the second replaces the first instead of
+becoming its sibling. Dotted version vectors [2] fix this; we did not build them (Section&nbsp;8.1).</p>
+
+<h3 id="s3-6"><span class="num">3.6</span>Durability on one node</h3>
+
+<p class="noindent">A node keeps all of its data in a Python dictionary in memory; reads never touch the disk.
+Every change is first appended as one JSON line to the write-ahead log and forced to disk with
+<code>fsync</code>; only then is the dictionary updated and the write acknowledged. Every 1,000 log lines the
+node writes the whole dictionary to a snapshot file and clears the log. On restart it loads the snapshot,
+replays the log on top of it, and only then opens its port and joins gossip.</p>
+
+<p>The order of every step was chosen so that a crash at any moment loses nothing that was acknowledged:</p>
+<ul>
+  <li><b>Log before memory.</b> If memory came first, a crash in between could lose a write the node had
+  already served to a reader.</li>
+  <li><b>Snapshot through a temporary file and a rename.</b> The rename is atomic, so a crash while the snapshot
+  is written never destroys the old one. The log is cleared only after the rename.</li>
+  <li><b>A torn last line is skipped.</b> A crash in the middle of an append leaves half a line at the end of the
+  log. Replay drops it and cuts the file back; that write was never acknowledged.</li>
+  <li><b>No retry after a failed log write or <code>fsync</code>.</b> The node logs the error and exits. A retried
+  write could leave half a line in the middle of the log, and after a failed <code>fsync</code> Linux may drop
+  the data and let the next <code>fsync</code> succeed, so a retry could acknowledge a lost write. A restart is
+  cheap: one snapshot plus at most 1,000 log lines.</li>
+</ul>
+<p class="noindent">A failed snapshot, on the other hand, loses nothing, because the log still holds every
+write; the node keeps running and tries again after the next 1,000 writes. The <code>fsync</code> runs in a
+worker thread while the node holds the storage lock, so a slow disk never blocks the event loop that also
+sends heartbeats. Deletes are tombstones, which are never purged (Section&nbsp;8.1).</p>
+
+<h3 id="s3-7"><span class="num">3.7</span>Noticing failures</h3>
+
+<p class="noindent">Every node keeps a table with one row per member: a heartbeat counter, an incarnation number
+(the member's boot time in milliseconds) and the moment this node last saw that member's heartbeat rise. Every
+second a node raises its own heartbeat and swaps its whole table with one random other node (push-pull). For
+each member, both sides keep the row with the higher (incarnation, heartbeat) pair. Each node then judges every
+member by itself, using only its own clock (Table&nbsp;4).</p>
+
+<div class="tbl">
+<table class="full">
+  <thead><tr><th style="width:28%">Heartbeat last rose …</th><th style="width:15%">State</th><th>What the coordinator does</th></tr></thead>
+  <tbody>
+    <tr><td>less than 5&nbsp;s ago</td><td>ALIVE</td><td>uses it normally</td></tr>
+    <tr><td>5–10&nbsp;s ago</td><td>SUSPECT</td><td>still asks it for reads; a stand-in takes its writes</td></tr>
+    <tr><td>more than 10&nbsp;s ago</td><td>DEAD</td><td>skips it for reads and writes; a stand-in takes its writes</td></tr>
+    <tr><td>rises again</td><td>ALIVE at once</td><td>uses it again; hints for it are delivered right away</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 4:</b> How a node judges another member. All times are measured on the judging node's own clock.</div>
+</div>
+
+<ul>
+  <li><b>States are never gossiped, only heartbeats.</b> A node's state for a member is its own opinion. If
+  states were gossiped, we would need rules for whose opinion overrules whose, as in SWIM [3]; with heartbeats
+  only, the newest heartbeat simply wins.</li>
+  <li><b>Gossip is the only source of liveness.</b> A failed call to a node does not mark it down, so the
+  system never has two sources of liveness that disagree.</li>
+  <li><b>DEAD nodes are still gossiped with.</b> The partner is picked from all other nodes, so after a network
+  partition heals the tables recover by themselves.</li>
+  <li><b>Refutation.</b> If a node receives its own row with a higher (incarnation, heartbeat) pair than it has
+  (an old life of itself, for example after a restart within the same millisecond or a clock jump), it sets its
+  incarnation one higher, so that its current life wins everywhere.</li>
+  <li><b>SUSPECT after 5&nbsp;s, not 3&nbsp;s.</b> Because the gossip partner is random, a new heartbeat
+  sometimes needs several rounds to reach a given node. In a simulation of a healthy five-node cluster, a 3&nbsp;s
+  limit gave about 6–7 false SUSPECTs per 1,000 rounds and 5&nbsp;s gave none. DEAD never fired falsely.</li>
+</ul>
+<p class="noindent">Gossip rounds run at a fixed rate, and each gossip call times out after 500&nbsp;ms, so a slow
+peer never delays the next round. Figure&nbsp;3 shows a crash from the other nodes' point of view.</p>
+
+<figure>
+<svg viewBox="0 0 700 158" width="600" xmlns="http://www.w3.org/2000/svg" font-family="LM Roman, serif" font-size="12.5">
+  <defs>
+    <marker id="ah3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#000"/>
+    </marker>
+  </defs>
+  <!-- bar: 24 px per second, starting at x = 40 -->
+  <rect x="40" y="80" width="120" height="26" fill="#a9c4eb"/>
+  <rect x="160" y="80" width="120" height="26" fill="#f4b968"/>
+  <rect x="280" y="80" width="192" height="26" fill="#e58a8a"/>
+  <rect x="472" y="80" width="48" height="26" fill="#c8c8c8"/>
+  <rect x="520" y="80" width="144" height="26" fill="#8fd19e"/>
+  <g text-anchor="middle">
+    <text x="100" y="97.5">still ALIVE</text>
+    <text x="220" y="97.5">SUSPECT</text>
+    <text x="376" y="97.5">DEAD</text>
+    <text x="592" y="97.5">ALIVE, catching up</text>
+  </g>
+  <!-- axis -->
+  <line x1="40" y1="114" x2="668" y2="114" stroke="#000" stroke-width="0.8"/>
+  <g font-size="11.5" text-anchor="middle">
+    <line x1="40" y1="114" x2="40" y2="118" stroke="#000"/><text x="40" y="131">0 s</text>
+    <line x1="160" y1="114" x2="160" y2="118" stroke="#000"/><text x="160" y="131">5 s</text>
+    <line x1="280" y1="114" x2="280" y2="118" stroke="#000"/><text x="280" y="131">10 s</text>
+    <line x1="400" y1="114" x2="400" y2="118" stroke="#000"/><text x="400" y="131">15 s</text>
+    <line x1="520" y1="114" x2="520" y2="118" stroke="#000"/><text x="520" y="131">20 s</text>
+    <line x1="640" y1="114" x2="640" y2="118" stroke="#000"/><text x="640" y="131">25 s</text>
+    <text x="354" y="151" font-style="italic">time since the crash</text>
+  </g>
+  <!-- upper row of events -->
+  <g text-anchor="middle">
+    <text x="40" y="16">node</text><text x="40" y="30">crashes</text>
+    <line x1="40" y1="36" x2="40" y2="78" stroke="#000" marker-end="url(#ah3)"/>
+    <text x="280" y="16">DEAD after 10.1–11.5 s:</text><text x="280" y="30">reads skip it too</text>
+    <line x1="280" y1="36" x2="280" y2="78" stroke="#000" marker-end="url(#ah3)"/>
+    <text x="472" y="16">restarted:</text><text x="472" y="30">replays its log</text>
+    <line x1="472" y1="36" x2="472" y2="78" stroke="#000" marker-end="url(#ah3)"/>
+  </g>
+  <!-- lower row of events -->
+  <text x="160" y="47" text-anchor="middle">SUSPECT after 5.1–6.6 s:</text>
+  <text x="160" y="61" text-anchor="middle">writes go to a stand-in</text>
+  <line x1="160" y1="66" x2="160" y2="78" stroke="#000" marker-end="url(#ah3)"/>
+  <text x="527" y="47">ALIVE everywhere</text>
+  <text x="527" y="61">0.1–2.0 s later</text>
+  <line x1="520" y1="42" x2="520" y2="78" stroke="#000" marker-end="url(#ah3)"/>
+</svg>
+<div class="caption"><b>Figure 3:</b> A crash seen by the other nodes, with the times measured on the real cluster
+(Section&nbsp;6.5). For the first 5&nbsp;s the others still think the node is ALIVE; writes to its keys still reach
+W&nbsp;=&nbsp;2 through the two other owners. After the restart, hints arrive and read repair and anti-entropy fix the
+rest. How long the node stays down varies; 18&nbsp;s is an example.</div>
+</figure>
+
+<h3 id="s3-8"><span class="num">3.8</span>Keeping copies in line</h3>
+
+<p class="noindent">A copy falls behind when its owner was down during a write, when the owner answered too late,
+or when a hint was lost. Three mechanisms repair copies, and each covers what the others miss (Table&nbsp;5).</p>
+
+<p class="para"><span class="runin">Sloppy quorum and hinted handoff.</span>Before it replicates a write, the
+coordinator replaces every owner that is not ALIVE in its view with a stand-in: the next ALIVE node clockwise after
+the N owners that is not used yet (N3 for key k in Figure&nbsp;2). The stand-in does not store the version as its own
+data but in a separate hint table, written to the same log with <code>fsync</code>, and its acknowledgement counts
+toward W. Every 5&nbsp;s, and at once when gossip shows an owner ALIVE again, the stand-in sends that owner's hints
+back one at a time with an ordinary <code>ReplicaPut</code>, and deletes each hint after the owner acknowledges it.
+If an acknowledgement is lost, the hint is simply sent again, which is harmless (Table&nbsp;3).</p>
+
+<p>Stand-ins do not return hints on reads: reads ask only the owners, so R&nbsp;=&nbsp;2 always means two real copies.
+The price is that with two of a key's three owners down, a write succeeds but a read with R&nbsp;=&nbsp;2 fails (a read
+with R&nbsp;=&nbsp;1 works). With the sloppy quorum switched off in the configuration, the same write fails with
+<code>QUORUM_FAILED</code>; we test both.</p>
+
+<p class="para"><span class="runin">Read repair.</span>After answering a read, the coordinator waits in the background
+for the owners that had not answered yet (each still limited to 500&nbsp;ms), merges everything, and sends each owner
+exactly the versions it is missing. The client never waits for this. A failed repair is not retried, and an owner
+that did not answer is not repaired, because nobody knows what it holds; anti-entropy covers both cases.</p>
+
+<p class="para"><span class="runin">Merkle-tree anti-entropy.</span>Every 10&nbsp;s each node takes the next partner in
+turn (round-robin over the other ALIVE nodes) and checks the keys the two of them both own. Each side builds a hash
+tree over those keys from memory: every key's versions are hashed with SHA-256, the keys are grouped into 256 fixed
+buckets, and the root is the hash of the 256 bucket hashes. The first call, <code>CompareTree</code>, sends only the
+root. If the roots match, which is the normal case, the round ends after this one small call. Otherwise the partner
+returns its 256 bucket hashes, and <code>ExchangeBuckets</code> swaps the versions in the buckets that differ, in
+both directions, at most 32 buckets per round to keep messages small. Both sides store what they receive with the
+usual merge. Unlike a random choice, round-robin guarantees that every pair of nodes is compared within four rounds.</p>
+
+<p>Dynamo and Cassandra keep one tree per key range. We keep one tree per pair of nodes, over the keys both own:
+it needs one filter on top of the owner lookup and gives the same result at our cluster size. The tree is rebuilt
+from memory every round (about 60&nbsp;ms for 10,000 keys) and never stored, so it can never be out of date.</p>
+
+<div class="tbl">
+<table class="full">
+  <thead><tr><th style="width:19%">Mechanism</th><th style="width:22%">When it runs</th><th style="width:27%">What it fixes</th><th>What it misses (covered by)</th></tr></thead>
+  <tbody>
+    <tr><td>Hinted handoff</td><td>an owner is down during a write</td><td>the writes that owner missed</td><td>a hint lost with its stand-in (anti-entropy)</td></tr>
+    <tr><td>Read repair</td><td>after every read, in the background</td><td>owners that answered with old versions</td><td>keys nobody reads; owners that did not answer (anti-entropy)</td></tr>
+    <tr><td>Anti-entropy</td><td>every 10&nbsp;s on every node</td><td>any difference between two owners of a key</td><td>nothing, but it can take tens of seconds</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 5:</b> The three ways copies are brought back in line.</div>
+</div>
+
+<!-- ============================== 4 IMPLEMENTATION ============================== -->
+<h2 id="s4"><span class="num">4</span>Implementation</h2>
+
+<p class="noindent">Everything is written in Python with <code>asyncio</code>; each node runs one event loop. We used
+<code>grpcio</code> and Protocol Buffers for all calls, PyYAML for the configuration, pytest for the tests and
+matplotlib for the graphs. The project targets Python 3.11, the version in the Docker image. (On one laptop, Python
+3.14 with grpcio 1.84 sometimes crashed inside gRPC's C code during long test runs, independently of our code, so the
+test and chaos runs in this report used Python 3.12.)</p>
+
+<div class="tbl split">
+<table class="full">
+  <thead><tr><th style="width:38%">File</th><th>What it does</th><th class="r">Lines</th></tr></thead>
+  <tbody>
+    <tr><td><code>dynamo/coordinator.py</code></td><td>routing, forwarding, quorum wait, sloppy quorum, read repair</td><td class="r">418</td></tr>
+    <tr><td><code>dynamo/storage.py</code></td><td>data in memory, write-ahead log, snapshots, hints</td><td class="r">384</td></tr>
+    <tr><td><code>dynamo/server.py</code></td><td>gRPC server, request checks, starting and stopping the parts</td><td class="r">233</td></tr>
+    <tr><td><code>dynamo/membership.py</code></td><td>member table, heartbeat ages, ALIVE / SUSPECT / DEAD</td><td class="r">210</td></tr>
+    <tr><td><code>dynamo/antientropy.py</code></td><td>anti-entropy rounds</td><td class="r">188</td></tr>
+    <tr><td><code>dynamo/vclock.py</code>, <code>version.py</code></td><td>vector clocks; merging versions; the client context</td><td class="r">245</td></tr>
+    <tr><td><code>dynamo/config.py</code></td><td>loads and checks <code>cluster.yaml</code></td><td class="r">108</td></tr>
+    <tr><td><code>dynamo/handoff.py</code></td><td>hint delivery loop</td><td class="r">102</td></tr>
+    <tr><td><code>dynamo/gossip.py</code></td><td>gossip loop</td><td class="r">74</td></tr>
+    <tr><td><code>dynamo/ring.py</code>, <code>merkle.py</code></td><td>consistent hashing; hash trees (pure functions)</td><td class="r">122</td></tr>
+    <tr><td><code>dynamo/replica.py</code>, <code>peers.py</code>, <code>wire.py</code>, <code>reqid.py</code></td><td>node-to-node handlers, channels, message conversion, request ids in logs</td><td class="r">232</td></tr>
+    <tr><td><code>client/cli.py</code></td><td>the <code>kv</code> command</td><td class="r">291</td></tr>
+    <tr><td><code>proto/dynamo/dynamo.proto</code></td><td>all messages and services</td><td class="r">183</td></tr>
+    <tr class="mid"><td><code>tools/</code></td><td>cluster scripts, chaos runs, benchmarks, dashboard, demo scripts</td><td class="r">3,300</td></tr>
+    <tr><td><code>tests/</code></td><td>449 automated tests</td><td class="r">5,910</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 6:</b> Code layout (generated gRPC code not counted). The node itself is about 2,300 lines.</div>
+</div>
+
+<p class="noindent">Starting a cluster and using it takes a few commands:</p>
+<pre>make up                                    # 5 nodes in Docker Compose, ports 50051-50055
+tools/cluster_local.sh start               # or the same 5 nodes as local processes
+python -m client.cli --node localhost:50051 put cart:42 book
+python -m client.cli --node localhost:50054 get cart:42       # any node can answer
+python -m client.cli --node localhost:50052 info              # node2's view of all members</pre>
+
+<p class="noindent">The configuration file <code>cluster.yaml</code> holds the node list and every setting:
+N&nbsp;=&nbsp;3, R&nbsp;=&nbsp;2, W&nbsp;=&nbsp;2, 32 virtual nodes, 500&nbsp;ms per call, 1.5&nbsp;s per request, gossip every
+1&nbsp;s, SUSPECT after 5&nbsp;s, DEAD after 10&nbsp;s, hint delivery every 5&nbsp;s, anti-entropy every 10&nbsp;s, a
+snapshot every 1,000 log lines, and the sloppy quorum on or off. Each node keeps its data in its own folder
+(<code>/data/&lt;node&gt;</code> in Docker), so a container can be killed and started again with its data. Every
+log line carries the node id and a request id that is passed from node to node, so one client request can be
+followed through the logs of the whole cluster.</p>
+
+<!-- ============================== 5 CORRECTNESS ============================== -->
+<h2 id="s5"><span class="num">5</span>Is it correct?</h2>
+
+<p class="noindent">We tested at three levels: unit tests of each part; tests on a cluster of five real nodes started
+inside the test process; and tests on five separate node processes with the production timers, including the chaos
+runs.</p>
+
+<h3 id="s5-1"><span class="num">5.1</span>Unit and in-process tests</h3>
+
+<div class="tbl split">
+<table class="full">
+  <thead><tr><th style="width:27%">Area</th><th>What is checked (examples)</th><th class="r">Tests</th></tr></thead>
+  <tbody>
+    <tr><td>Storage</td><td>kill without closing, at many points, then restart; torn last line; snapshot and log replay; failed <code>fsync</code> stops the node; hints survive a crash</td><td class="r">45</td></tr>
+    <tr><td>Vector clocks, versions</td><td>compare / merge / prune tables; symmetry over random clocks; the same stored result for any arrival order</td><td class="r">69</td></tr>
+    <tr><td>Ring, configuration</td><td>same key gives the same owners; N different nodes; removing a node moves only its keys; bad settings rejected</td><td class="r">29</td></tr>
+    <tr><td>Coordinator, request path</td><td>forwarding, quorum wait, giving up early, timeouts, siblings, delete then put</td><td class="r">74</td></tr>
+    <tr><td>Gossip, membership</td><td>SUSPECT and DEAD timing, refutation, restart, a network partition that heals</td><td class="r">46</td></tr>
+    <tr><td>Handoff, sloppy quorum, read repair</td><td>hint stored and delivered after a restart; duplicate deliveries harmless; strict reads; stale owner repaired</td><td class="r">20</td></tr>
+    <tr><td>Anti-entropy</td><td>identical copies need one call; missing keys flow both ways; deletes and siblings converge; a large drift converges over several rounds; hints left out</td><td class="r">37</td></tr>
+    <tr><td>Server, CLI, logging</td><td>request checks, the CLI's context file, request ids</td><td class="r">54</td></tr>
+    <tr><td>Tools</td><td>benchmark, dashboard, test-cluster helpers</td><td class="r">66</td></tr>
+    <tr class="mid"><td><b>Total</b></td><td></td><td class="r"><b>440</b></td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 7:</b> Automated tests by area. The in-process tests start five real nodes, with real gRPC
+on local ports, inside the test process, with shorter timers.</div>
+</div>
+
+<p class="noindent">All of them pass (439, plus one optional disk-timing test that is skipped by default); a full run
+takes about 45 seconds. The storage crash tests stop the storage at many points inside a write and inside a snapshot
+and check that every acknowledged write is there after a restart.</p>
+
+<h3 id="s5-2"><span class="num">5.2</span>Tests on the real cluster</h3>
+
+<div class="tbl split">
+<table class="full">
+  <thead><tr><th>#</th><th style="width:40%">Test</th><th>Expected and observed</th><th>Result</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>write through node1, read through node4</td><td>the same value</td><td>pass</td></tr>
+    <tr><td>2</td><td>crash one owner; for 15&nbsp;s put and get 20 keys through random live nodes</td><td>every request succeeds and returns the value just written</td><td>pass</td></tr>
+    <tr><td>3</td><td>crash two owners of a key; sloppy quorum off; W&nbsp;=&nbsp;2</td><td><code>QUORUM_FAILED</code></td><td>pass</td></tr>
+    <tr><td>4</td><td>the same with the sloppy quorum on</td><td>write succeeds through stand-ins; both owners get the value after their restart, with no read</td><td>pass</td></tr>
+    <tr><td>5</td><td>two writes with the same old context through different coordinators</td><td>a read returns 2 siblings; writing their merge leaves 1 value</td><td>pass</td></tr>
+    <tr><td>6</td><td>an owner misses a write, comes back, and the key is read</td><td>the stale owner is updated by read repair</td><td>pass</td></tr>
+    <tr><td>7</td><td>crash a node</td><td>SUSPECT in all other views after 5.1–6.6&nbsp;s, DEAD after 10.1–11.5&nbsp;s; ALIVE 2.0&nbsp;s after its restart</td><td>pass</td></tr>
+    <tr><td>8</td><td>5 minutes of random faults under load (Section&nbsp;5.3)</td><td>no acknowledged write lost; all copies identical at the end</td><td>pass</td></tr>
+    <tr><td>9</td><td>write a key to one owner only and never read it</td><td>on all three owners within 60&nbsp;s (it took 18&nbsp;s in a manual check)</td><td>pass</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 8:</b> The nine tests on five separate node processes with the production timers. All nine
+pass; the whole run takes about 7 minutes.</div>
+</div>
+
+<p class="noindent">Tests 1–8 are the cluster tests from our plan; test 9 was added with anti-entropy. The tests never
+sleep for a fixed time: they poll until the state the next step needs is reached (for example, a node ALIVE in every
+view), and each test uses its own fresh keys. The same suite can run against the Docker cluster; the runs reported here
+used local processes.</p>
+
+<h3 id="s5-3"><span class="num">5.3</span>Chaos runs: is any acknowledged write lost?</h3>
+
+<p class="para"><span class="runin">Setup.</span>Eight clients send a mix of requests to random live nodes, about 100
+per second in total: 40% writes to new keys, 40% overwrites of keys the client owns (read first, then write with that
+context) and 20% plain reads. Meanwhile a loop injects one fault at a time on a random node: a crash (<code>kill -9</code>,
+60%), a clean stop (25%) or a freeze (<code>SIGSTOP</code> for 3–8&nbsp;s, 15%), lasting 5–20&nbsp;s. The next fault
+starts only after the node is ALIVE again in every node's view, plus 5&nbsp;s: with N&nbsp;=&nbsp;3 and W&nbsp;=&nbsp;2,
+two nodes down at once could make writes fail legitimately, and the test would prove nothing. One random seed drives
+every choice, so a run can be repeated exactly.</p>
+
+<p class="para"><span class="runin">What "lost" means.</span>Every write is logged with its outcome: <i>ok</i>,
+<i>failed</i> (<code>QUORUM_FAILED</code>) or <i>unknown</i> (no answer, so it may or may not have been stored). At the
+end, once all copies agree, every key is read with R&nbsp;=&nbsp;3. An acknowledged value is <i>accounted for</i> if it is
+still there, or if a later write of the same key was made with a context that contained it (the client replaced it on
+purpose) and that later write is itself accounted for. An acknowledged value that is not accounted for is <i>lost</i>.
+Our first rule required the later write to be acknowledged too. It reported false losses when a coordinator stored the
+later write and crashed before replying: that write's outcome was unknown, although it really had replaced the value.</p>
+
+<div class="tbl">
+<table style="width:82%">
+  <thead><tr><th></th><th class="r">Run 1</th><th class="r">Run 2</th></tr></thead>
+  <tbody>
+    <tr><td>Faults (crash / stop / freeze)</td><td class="r">16 (8 / 6 / 2)</td><td class="r">15 (11 / 3 / 1)</td></tr>
+    <tr><td>Writes attempted</td><td class="r">30,820</td><td class="r">31,423</td></tr>
+    <tr><td>&nbsp;&nbsp;acknowledged</td><td class="r">30,527 (99.0%)</td><td class="r">31,146 (99.1%)</td></tr>
+    <tr><td>&nbsp;&nbsp;failed / unknown</td><td class="r">6 / 287</td><td class="r">6 / 271</td></tr>
+    <tr><td>Reads succeeded / attempted</td><td class="r">22,928 / 23,189</td><td class="r">23,387 / 23,592</td></tr>
+    <tr class="mid"><td>Acknowledged values present at the end</td><td class="r">15,523</td><td class="r">15,818</td></tr>
+    <tr><td>&nbsp;&nbsp;replaced on purpose by a later write</td><td class="r">15,004</td><td class="r">15,328</td></tr>
+    <tr><td>&nbsp;&nbsp;<b>lost</b></td><td class="r"><b>0</b></td><td class="r"><b>0</b></td></tr>
+    <tr><td>Values no client wrote</td><td class="r">0</td><td class="r">0</td></tr>
+    <tr><td>All copies identical after the last fault</td><td class="r">25.9&nbsp;s</td><td class="r">21.6&nbsp;s</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 9:</b> The two chaos runs (about 5 minutes of faults each, then the final check). Run 2 is
+test 8 of Table&nbsp;8. "All copies identical" means that all three owners held the same set of versions for every key
+(15,688 and 15,965 keys).</div>
+</div>
+
+<p class="para"><span class="runin">What this shows.</span>No acknowledged write was lost in 31 faults, 19 of which killed a
+node in the middle of requests. Writes stayed available: 99.0% and 99.1% were acknowledged. Almost all of the others
+got no answer at all (<i>unknown</i>), because the node handling them died mid-request; only 6 per run were refused with
+<code>QUORUM_FAILED</code>. After the last fault, hinted handoff, read repair and anti-entropy made all copies identical
+within 26&nbsp;s, and the store never returned a value that no client had written.</p>
+
+<!-- ============================== 6 PERFORMANCE ============================== -->
+<h2 id="s6"><span class="num">6</span>How fast is it?</h2>
+
+<p class="para"><span class="runin">Setup.</span>All benchmarks ran on one laptop (Intel i5-1245U, 12 threads, 30&nbsp;GiB
+memory, SSD), with the nodes and the load generator as local processes and with the production timers. Each benchmark
+used 16 clients, 50% reads and 50% writes of 1&nbsp;KB values over 10,000 preloaded keys, a 10&nbsp;s warm-up and then
+60&nbsp;s of measurement, repeated 3 times. We report the median run and show the range of the three. Each client sends a
+request to a random node, waits for the answer, then sends the next one (a closed loop); writes carry the last context
+the client saw for the key. Every write pays a real <code>fsync</code>. The raw numbers are in
+<code>results/bench.csv</code>, and <code>python -m tools.bench plot</code> draws every graph.</p>
+
+<p>Two warnings apply to all numbers below. Run-to-run noise is large (often ±25%), because the laptop's 15&nbsp;W processor
+changes its speed under load. And all nodes share one processor and one disk, so adding nodes adds no hardware.</p>
+
+<div class="tbl">
+<table class="full">
+  <thead>
+    <tr><th>Nodes</th><th>N, R, W</th><th>Node down</th><th class="r">ops/s</th><th class="r">range of 3 runs</th><th class="r">p50 (ms)</th><th class="r">p99 (ms)</th><th class="r">errors</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>5</td><td>3, 1, 1</td><td>–</td><td class="r">956</td><td class="r">635–970</td><td class="r">5.3</td><td class="r">189</td><td class="r">0</td></tr>
+    <tr><td>5</td><td>3, 2, 2</td><td>–</td><td class="r">732</td><td class="r">512–749</td><td class="r">9.6</td><td class="r">216</td><td class="r">2</td></tr>
+    <tr><td>5</td><td>3, 3, 3</td><td>–</td><td class="r">833</td><td class="r">648–880</td><td class="r">11.4</td><td class="r">150</td><td class="r">34</td></tr>
+    <tr><td>5</td><td>3, 1, 3</td><td>–</td><td class="r">733</td><td class="r">526–946</td><td class="r">10.9</td><td class="r">164</td><td class="r">56</td></tr>
+    <tr><td>5</td><td>3, 2, 2</td><td>1, DEAD</td><td class="r">654</td><td class="r">440–672</td><td class="r">9.7</td><td class="r">240</td><td class="r">0</td></tr>
+    <tr><td>3</td><td>3, 2, 2</td><td>–</td><td class="r">611</td><td class="r">547–703</td><td class="r">8.6</td><td class="r">239</td><td class="r">37</td></tr>
+    <tr><td>1</td><td>1, 1, 1</td><td>–</td><td class="r">1,227</td><td class="r">1,175–1,469</td><td class="r">10.8</td><td class="r">83</td><td class="r">0</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 10:</b> Benchmark results, median run of 3. "Errors" counts <code>QUORUM_FAILED</code> answers
+and timeouts in that run, out of 39,000–74,000 requests; they are not counted in ops/s.</div>
+</div>
+
+<h3 id="s6-1"><span class="num">6.1</span>E1: what do quorums cost?</h3>
+
+<figure>
+<img src="../results/nrw.png" alt="Throughput and latency for four N,R,W settings on 5 nodes">
+<div class="caption"><b>Figure 4:</b> E1: five nodes with four (N,R,W) settings. Left: throughput (median of 3 runs, bars
+show the range). Right: median and 99th-percentile latency.</div>
+</figure>
+
+<p class="para"><span class="runin">What this shows.</span>The median latency follows the number of copies the coordinator
+waits for: 5.3&nbsp;ms when it waits for one, 9.6–11.4&nbsp;ms when it waits for two or three, because it must wait for the
+slower copy. R&nbsp;=&nbsp;W&nbsp;=&nbsp;1 is the fastest, but R&nbsp;+&nbsp;W&nbsp;≤&nbsp;N, so a read can miss the latest write;
+R&nbsp;=&nbsp;W&nbsp;=&nbsp;2 costs about 4&nbsp;ms more per request and guarantees that reads and writes overlap. The throughput
+differences between (3,2,2), (3,3,3) and (3,1,3) are within the noise. Only the settings with R&nbsp;=&nbsp;3 or W&nbsp;=&nbsp;3
+had <code>QUORUM_FAILED</code> errors: when every copy must answer, one slow node is enough to miss the deadline.</p>
+
+<h3 id="s6-2"><span class="num">6.2</span>E2: what does replication cost?</h3>
+
+<figure>
+<img src="../results/cluster_size.png" alt="Throughput and latency for 1, 3 and 5 nodes">
+<div class="caption"><b>Figure 5:</b> E2: one node with N&nbsp;=&nbsp;1 against three and five nodes with
+(N,R,W)&nbsp;=&nbsp;(3,2,2), all on the same laptop.</div>
+</figure>
+
+<p class="para"><span class="runin">What this shows.</span>One node with N&nbsp;=&nbsp;1 is the fastest (1,227&nbsp;ops/s),
+because every request is one local write instead of three. With N&nbsp;=&nbsp;3 every write is done three times, with three
+<code>fsync</code>s on the same disk, so three and five nodes are slower: on one machine they buy fault tolerance, not
+speed. Five nodes beat three (732 against 611&nbsp;ops/s) because the same work is spread over more processes. On separate
+machines each node would bring its own processor and disk, and we would expect throughput to grow with the cluster; we
+could not measure that on one laptop.</p>
+
+<h3 id="s6-3"><span class="num">6.3</span>E3: one node down</h3>
+
+<figure>
+<img src="../results/killed.png" alt="Throughput and latency with one node killed">
+<div class="caption"><b>Figure 6:</b> E3: (3,2,2) on five nodes, with all nodes up and with one node killed (measured after the
+others see it DEAD).</div>
+</figure>
+
+<p class="para"><span class="runin">What this shows.</span>With one of five nodes DEAD, the cluster served every request in the
+median run, at about 10% lower throughput (654 against 732&nbsp;ops/s). For each key the dead node owned, the two live owners
+still make R&nbsp;=&nbsp;2 and W&nbsp;=&nbsp;2, and a stand-in takes the dead owner's share of the writes.</p>
+
+<h3 id="s6-4"><span class="num">6.4</span>E4: a crash and a restart, second by second</h3>
+
+<figure>
+<img src="../results/timeline.png" alt="Throughput and p99 latency per second while node5 is killed and restarted">
+<div class="caption"><b>Figure 7:</b> E4: (3,2,2) on five nodes; node5 is killed at 30&nbsp;s and started again at 60&nbsp;s.
+Successful requests per second (blue), failed requests per second (red bars) and p99 latency (orange, right axis).</div>
+</figure>
+
+<p class="para"><span class="runin">What this shows.</span>Killing node5 at 30&nbsp;s causes no visible drop: with W&nbsp;=&nbsp;2
+the coordinator does not wait for the dead owner. The <i>restart</i> at 60&nbsp;s is what hurts: for about 20&nbsp;s
+throughput falls from about 800 to 30–200&nbsp;ops/s, p99 latency rises to 1–3&nbsp;s and a few requests fail. All the
+catch-up work lands on the restarted node at once: about 30&nbsp;s of hinted writes, delivered one call at a time; read repair
+for every stale key it is asked about; and anti-entropy rounds, each write with its own <code>fsync</code>. We have not yet
+measured which of these dominates (Section&nbsp;8.1).</p>
+
+<h3 id="s6-5"><span class="num">6.5</span>E5: how fast are failures noticed?</h3>
+
+<div class="tbl">
+<table style="width:86%">
+  <thead><tr><th>Event</th><th class="r">Measured</th></tr></thead>
+  <tbody>
+    <tr><td>crashed node is SUSPECT in all four other views</td><td class="r">5.1–6.6&nbsp;s</td></tr>
+    <tr><td>crashed node is DEAD in all four other views</td><td class="r">10.1–11.5&nbsp;s</td></tr>
+    <tr><td>restarted node is ALIVE in every view (test 7)</td><td class="r">2.0&nbsp;s</td></tr>
+    <tr><td>the same, over the 31 faults of the chaos runs</td><td class="r">0.1–1.9&nbsp;s</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 11:</b> Failure detection on the real cluster, with SUSPECT after 5&nbsp;s and DEAD after 10&nbsp;s
+without a rising heartbeat.</div>
+</div>
+
+<p class="para"><span class="runin">What this shows.</span>The 0.1–1.6&nbsp;s beyond the configured limits is the time gossip
+needs to spread: each node hears a member's heartbeat through random partners, so the last heartbeat reaches the four
+others at slightly different times. Coming back is faster than going down, because a single new heartbeat is enough. A
+node that is ALIVE again is used at once, although another node's gRPC channel to it can still be waiting to reconnect for
+up to 1&nbsp;s (Section&nbsp;8).</p>
+
+<h3 id="s6-6"><span class="num">6.6</span>Extra: how many virtual nodes?</h3>
+
+<div class="tbl">
+<table class="full">
+  <thead>
+    <tr><th rowspan="2">Positions per node</th><th class="grp" colspan="2">First owner of (ideal 2,000)</th><th class="grp" colspan="2">Copies held, N&nbsp;=&nbsp;3 (ideal 6,000)</th><th rowspan="2" class="r">Keys moved when<br>node5 is removed</th></tr>
+    <tr><th class="r">range</th><th class="r">std. dev.</th><th class="r">range</th><th class="r">std. dev.</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td class="r">206–5,074</td><td class="r">1,755</td><td class="r">3,793–8,661</td><td class="r">1,832</td><td class="r">1,133</td></tr>
+    <tr><td>8</td><td class="r">1,312–2,542</td><td class="r">448</td><td class="r">4,524–8,184</td><td class="r">1,235</td><td class="r">1,312</td></tr>
+    <tr><td><b>32</b></td><td class="r"><b>1,811–2,311</b></td><td class="r"><b>181</b></td><td class="r"><b>5,753–6,323</b></td><td class="r"><b>239</b></td><td class="r"><b>2,311</b></td></tr>
+    <tr><td>128</td><td class="r">1,661–2,399</td><td class="r">257</td><td class="r">5,540–6,726</td><td class="r">410</td><td class="r">2,107</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 12:</b> How 10,000 keys spread over five nodes for different numbers of ring positions per node.</div>
+</div>
+
+<p class="para"><span class="runin">What this shows.</span>With one position per node, one node is the first owner of half of
+all keys. With 32, every node is within about ±15% of the ideal. 128 was not better on this key set: positions are random,
+so more of them only help on average, while the ring becomes four times larger. In every row, the keys that move when a node
+is removed are exactly that node's own keys, which is the property consistent hashing promises.</p>
+
+<!-- ============================== 7 LIVE ============================== -->
+<h2 id="s7"><span class="num">7</span>Running it live</h2>
+
+<p class="noindent">Since 22&nbsp;November 2026 the cluster has run around the clock on one Azure virtual machine
+(Standard_B1ms: 1 virtual CPU, 2&nbsp;GiB memory, Ubuntu 24.04), with the five nodes in Docker Compose. A web dashboard
+(<code>tools/dashboard.py</code>) runs next to them, talks to the nodes only through the normal client calls, and is served
+over HTTPS. The nodes' gRPC ports are not reachable from the internet. The address is on the title page; nothing has to be
+installed, and there is no login. Figure&nbsp;8 shows the page.</p>
+
+<p class="noindent">What a visitor can do:</p>
+<ul>
+  <li><b>Watch a failure spread.</b> Pause or kill a node and watch its column in the "who sees whom" grid turn SUSPECT after
+  about 5&nbsp;s and DEAD after about 10&nbsp;s, node by node, as gossip spreads.</li>
+  <li><b>Write and read.</b> Put, get and delete a key through any node, see its three owners on the ring and the vector clock
+  of every stored version.</li>
+  <li><b>See hinted handoff.</b> Kill one of a key's owners and write the key: a stand-in shows a hint for the dead owner.
+  Start the owner again, and the hint is handed over.</li>
+  <li><b>Make siblings.</b> Kill a key's first owner, write without a context through another node, start the owner again
+  and read: both values come back.</li>
+</ul>
+<p class="noindent">Because anyone can use it, the page protects the cluster: at most two of the five nodes can be down at
+once, a node stopped from the page restarts by itself after 2 minutes, and actions are rate-limited. When the screenshot was
+taken, the five nodes had been running for about nine days without a restart (heartbeat 786,640, one per second).</p>
+
+<figure>
+<div style="overflow:hidden; aspect-ratio: 1400 / 885; border: 0.5pt solid #999;">
+<img src="dashboard.png" alt="The live dashboard: node cards, the ring, and the who-sees-whom grid" style="width:100%">
+</div>
+<div class="caption"><b>Figure 8:</b> The live dashboard on 1&nbsp;December 2026. Top: one card per node (state, keys, deleted
+keys, heartbeat, start time) with Pause, Stop and Kill buttons. Left: the ring with all 160 positions. Right: every node's own
+view of every other node, from gossip. Further down the page (not shown): put, get and delete through any node, and a key
+lookup that shows what each node stores for the key, with vector clocks and hints.</div>
+</figure>
+
+<!-- ============================== 8 DISCUSSION ============================== -->
+<h2 id="s8"><span class="num">8</span>Discussion</h2>
+
+<p class="para"><span class="runin">Was the Dynamo design worth it?</span>For speed on one machine, no: five nodes with three
+copies served 40% fewer requests per second than a single node on the same laptop. What the copies buy is availability and
+safety. The cluster kept serving reads and writes through 31 faults, never lost an acknowledged write, and repaired itself
+without anyone stepping in. The price is weaker consistency: a read can briefly return an older value, or two siblings that
+the client must merge. For the uses Dynamo was built for, such as shopping carts, that is the right trade; for a bank balance
+it would not be.</p>
+
+<p class="para"><span class="runin">What we learned.</span></p>
+<ul>
+  <li><b>Fix the order of every durable step first.</b> "Log, then memory, then reply" and "new snapshot, then clear the log"
+  are what make a crash at any moment safe; the code follows from these orders.</li>
+  <li><b>Make storing a version idempotent.</b> Because storing a version a node already has changes nothing and writes no log
+  line, retries, repeated hints, read repair and anti-entropy can all run at the same time, in any order, without coordinating
+  with each other.</li>
+  <li><b>Use one source of truth for liveness.</b> Letting only gossip decide, and letting every node decide for itself, removed a
+  whole class of disagreements; we never needed rules for whose opinion wins.</li>
+  <li><b>Choose timeouts by measuring.</b> SUSPECT after 3&nbsp;s looked reasonable but gave false alarms in simulation; 5&nbsp;s
+  gave none.</li>
+  <li><b>Define "lost" precisely.</b> Our first no-loss check reported writes as lost that the system had handled correctly. Only the
+  chain rule of Section&nbsp;5.3 matches what Dynamo actually promises.</li>
+  <li><b>ALIVE is not the same as reachable.</b> Right after a restart, gossip can show a node ALIVE while another node's gRPC
+  channel to it is still waiting to reconnect (up to 1&nbsp;s). A read in that window skips the node and read repair misses it;
+  anti-entropy repairs it later.</li>
+  <li><b>A conflict needs two coordinators.</b> Two concurrent writes through the same coordinator look ordered
+  (Section&nbsp;3.5), so our siblings demo and test must send the second write through another node.</li>
+</ul>
+
+<h3 id="s8-1"><span class="num">8.1</span>Limitations</h3>
+<ul>
+  <li><b>Fixed membership.</b> The node list comes from the configuration. Nodes cannot join or leave while the cluster runs,
+  and keys never move.</li>
+  <li><b>Tombstones are never purged.</b> Deleted keys stay in memory and in every snapshot. Removing them safely requires
+  knowing that every owner has seen the delete.</li>
+  <li><b>Same-coordinator conflicts look ordered</b> (Section&nbsp;3.5).</li>
+  <li><b>Reads are strict while writes are sloppy.</b> With two of a key's three owners down, writes succeed, but reads with
+  R&nbsp;=&nbsp;2 fail until an owner returns.</li>
+  <li><b>Slow recovery after a restart</b> (Section&nbsp;6.4): about 20&nbsp;s of much lower throughput; the cause is not yet
+  isolated.</li>
+  <li><b>Large values in anti-entropy.</b> One <code>ExchangeBuckets</code> message carries up to 32 buckets. With values near
+  the 1&nbsp;MiB limit it could exceed gRPC's default 4&nbsp;MB message size. Our tests and demos use small values.</li>
+  <li><b>One machine.</b> All measurements ran on one laptop, with no real network delay and with a shared processor and disk.
+  The closed-loop load hides queueing delay, so a fixed-rate load would show a worse p99. The automated real-cluster tests ran on
+  local processes; the Docker setup was checked with our demo scripts and runs the live demo.</li>
+</ul>
+
+<h3 id="s8-2"><span class="num">8.2</span>Future work</h3>
+<ul>
+  <li><b>Adding and removing nodes at runtime</b>, moving the affected key ranges (our second stretch goal).</li>
+  <li><b>Dotted version vectors</b> [2], so that every pair of concurrent writes becomes siblings.</li>
+  <li><b>Faster recovery after a restart:</b> switch off hint delivery, read repair and anti-entropy one at a time to find
+  the cause, then send hints in batches and pace the repair work.</li>
+  <li><b>Reconnect at once</b> a node's gRPC channel when gossip shows the node ALIVE again.</li>
+  <li><b>Purge tombstones</b> once every owner has them.</li>
+  <li><b>Several machines and a fixed-rate load</b>, to measure real scaling and honest tail latency.</li>
+</ul>
+
+<!-- ============================== 9 CONCLUSION ============================== -->
+<h2 id="s9"><span class="num">9</span>Conclusion</h2>
+
+<p class="noindent">We built a leaderless, Dynamo-style key-value store with consistent hashing, replication with per-request
+quorums, vector clocks with siblings, gossip failure detection, a sloppy quorum with hinted handoff, read repair, Merkle-tree
+anti-entropy and a crash-safe write-ahead log. Every mechanism is small enough to explain, and they fit together because every
+path that copies data ends in the same order-free merge. On a real five-node cluster under random crashes, stops and freezes,
+the store acknowledged 99% of writes, lost none of the 61,673 it acknowledged, and made all copies identical within 26&nbsp;s of
+the last fault. The measurements show what replication costs on one machine (about 4&nbsp;ms more per request for
+R&nbsp;=&nbsp;W&nbsp;=&nbsp;2, and 40% lower throughput than a single node) and what it buys: a store that stays writable and
+heals itself when nodes fail. It has been running live on Azure since 22&nbsp;November 2026.</p>
+
+<h2 id="refs">References</h2>
+<ol class="small" style="padding-left:2em">
+  <li style="list-style:none; text-indent:-2em">[1]&nbsp;&nbsp;G. DeCandia, D. Hastorun, M. Jampani, G. Kakulapati, A. Lakshman, A. Pilchin,
+  S. Sivasubramanian, P. Vosshall and W. Vogels. “Dynamo: Amazon’s Highly Available Key-Value Store.” <i>Proc. 21st ACM
+  Symposium on Operating Systems Principles (SOSP)</i>, 2007, pp. 205–220.</li>
+  <li style="list-style:none; text-indent:-2em">[2]&nbsp;&nbsp;N. Preguiça, C. Baquero, P. S. Almeida, V. Fonte and R. Gonçalves.
+  “Dotted Version Vectors: Logical Clocks for Optimistic Replication.” arXiv:1011.5808, 2010.</li>
+  <li style="list-style:none; text-indent:-2em">[3]&nbsp;&nbsp;A. Das, I. Gupta and A. Motivala. “SWIM: Scalable Weakly-consistent
+  Infection-style Process Group Membership Protocol.” <i>Proc. International Conference on Dependable Systems and Networks
+  (DSN)</i>, 2002.</li>
+  <li style="list-style:none; text-indent:-2em">[4]&nbsp;&nbsp;R. C. Merkle. “A Digital Signature Based on a Conventional Encryption
+  Function.” <i>Advances in Cryptology (CRYPTO ’87)</i>, 1988.</li>
+</ol>
+
+<!-- ============================== APPENDICES ============================== -->
+<h2 id="appA" class="pagebreak"><span class="num">A</span>Requirement checklist</h2>
+
+<div class="tbl split" style="margin-top:4pt">
+<table class="full">
+  <thead><tr><th style="width:42%">Requirement (from our project write-up)</th><th>Where it is met</th></tr></thead>
+  <tbody>
+    <tr class="sub"><td colspan="2">Goals and deliverables</td></tr>
+    <tr><td>Consistent hashing with virtual nodes; removing a node moves about 1/<i>n</i> of the keys</td><td>MD5 ring, 32 positions per node (§3.2); measured in §6.6; ring tests</td></tr>
+    <tr><td>N&nbsp;=&nbsp;3 copies, quorums chosen per request (default 3/2/2)</td><td><code>r</code> and <code>w</code> in every request (§3.3, §3.4); E1 (§6.1)</td></tr>
+    <tr><td>Vector clocks, siblings, client-side merge</td><td>§3.5; cluster test 5; CLI keeps the context</td></tr>
+    <tr><td>Gossip failure detection ALIVE → SUSPECT → DEAD</td><td>§3.7; cluster test 7; E5 (§6.5)</td></tr>
+    <tr><td>Sloppy quorum and hinted handoff</td><td>§3.8; cluster tests 3 and 4</td></tr>
+    <tr><td>Read repair</td><td>§3.8; cluster test 6</td></tr>
+    <tr><td>Write-ahead log with <code>fsync</code>, snapshots, tombstones</td><td>§3.6; storage crash tests; chaos runs (§5.3)</td></tr>
+    <tr><td>gRPC API and a CLI (<code>kv put / get / delete / info</code>) that carries the context</td><td>§3.3, §4</td></tr>
+    <tr><td>Unit tests and cluster tests for crashes, restarts, partitions and concurrent writes</td><td>§5.1, §5.2</td></tr>
+    <tr><td>Benchmark report with plots; documented repository</td><td>§6; <code>results/README.md</code>; <code>README.md</code></td></tr>
+    <tr><td>Live demonstration with nodes killed and recovered</td><td>public dashboard (§7)</td></tr>
+    <tr class="sub"><td colspan="2">Expected results</td></tr>
+    <tr><td>Zero acknowledged writes lost under repeated crashes and restarts</td><td>0 of 61,673 in two chaos runs (§5.3)</td></tr>
+    <tr><td>Available with one node down (N&nbsp;=&nbsp;3, R&nbsp;=&nbsp;W&nbsp;=&nbsp;2)</td><td>cluster test 2; E3 (§6.3); 99% of writes during chaos</td></tr>
+    <tr><td>Failed nodes detected within about 10&nbsp;s; missed writes delivered on rejoin</td><td>DEAD after 10.1–11.5&nbsp;s (§6.5); cluster test 4</td></tr>
+    <tr><td>Latency of R&nbsp;=&nbsp;W&nbsp;=&nbsp;1 against R&nbsp;=&nbsp;W&nbsp;=&nbsp;2; throughput for 1, 3 and 5 nodes</td><td>E1 and E2 (§6.1, §6.2)</td></tr>
+    <tr class="sub"><td colspan="2">Added during the project and stretch goals</td></tr>
+    <tr><td>Merkle-tree anti-entropy</td><td>§3.8; cluster test 9</td></tr>
+    <tr><td>Live dashboard (stretch)</td><td>§7</td></tr>
+    <tr><td>Adding a node at runtime with key migration (stretch)</td><td>not built (§8.1, §8.2)</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 13:</b> Where each item of our project write-up is met.</div>
+</div>
+
+<h2 id="appB"><span class="num">B</span>Reproducing the results</h2>
+<pre># Set up and run the unit tests (the 9 real-cluster tests are skipped; about 45 s)
+python3 -m venv .venv &amp;&amp; .venv/bin/pip install -r requirements.txt
+make test PYTHON=.venv/bin/python
+
+# Phase 1 demo: one node; an acknowledged write survives kill -9 (starts its own node)
+tools/demo_phase1.sh
+
+# Start five nodes and check that they agree
+tools/cluster_local.sh start           # or: make up  (Docker; demos then need DOCKER=1)
+tools/check_cluster.sh                 # prints CLUSTER OK
+
+# Demos on the running cluster: quorums; failures, read repair, siblings; sloppy quorum
+tools/demo_phase2.sh &amp;&amp; tools/demo_phase3.sh &amp;&amp; tools/demo_sloppy.sh
+
+# The 9 real-cluster tests (about 7 minutes) and a 5-minute chaos run;
+# both restart the local cluster with the configuration they need and wipe ./data
+make cluster-test PYTHON=.venv/bin/python
+make chaos PYTHON=.venv/bin/python     # report in results/chaos-&lt;date&gt;.md
+
+# Benchmarks (about 30 minutes, on their own cluster on ports 50061+), graphs, dashboard
+.venv/bin/python -m tools.bench run
+.venv/bin/python -m tools.bench plot                  # needs matplotlib
+.venv/bin/python -m tools.dashboard --control local   # then open http://localhost:8080</pre>
+
+<h2 id="appC"><span class="num">C</span>Who built what</h2>
+
+<div class="tbl" style="margin-top:4pt">
+<table class="full">
+  <thead><tr><th style="width:22%">Member</th><th>Parts</th></tr></thead>
+  <tbody>
+    <tr><td>Prateek Tiwari</td><td>storage engine (write-ahead log, snapshots, crash recovery); vector clocks and version merging;
+      configuration and member table; gossip failure detection; Merkle-tree anti-entropy; the real-cluster test suite and the
+      chaos runs</td></tr>
+    <tr><td>Meet Ghelani</td><td>gRPC server and request checks; command-line client; the ring and the Docker and local cluster
+      setup; coordinator (forwarding and quorums); read repair; hinted handoff; sloppy quorum; benchmarks and graphs; dashboard
+      and the Azure deployment</td></tr>
+    <tr><td>Both</td><td>the interfaces between the parts (messages and configuration), and reviewing each other's designs and code</td></tr>
+  </tbody>
+</table>
+<div class="caption"><b>Table 14:</b> Division of the work.</div>
+</div>
+
+</body>
+</html>
